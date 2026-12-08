@@ -69,7 +69,7 @@ EXPECTED_FILES = {
     + _b300(_TRAINABLE_STANDARD + ["long/h200-inference-full", "long/h200-training-full"]),
     "Qwen/Qwen3.6-35B-A3B": _TRAINABLE_LONG + _TRAINABLE_STANDARD + _b300(_FULL_STANDARD_LONG),
     "Qwen/Qwen3.8-27B": _TRAINABLE_LONG + _TRAINABLE_STANDARD + _b300(_TRAINABLE_LONG + _TRAINABLE_STANDARD),
-    "Qwen/Qwen4-35B-A3B": ["standard/h200-inference-full"],
+    "Qwen/Qwen4-35B-A3B": ["standard/h200-inference-full", "long/h200-inference-full"],
     "Qwen/Qwen3-30B-A3B": [
         "standard/h200-inference-full",
         "standard/h200-training-full",
@@ -132,9 +132,9 @@ def _config(body: dict) -> dict:
 def test_checked_in_catalog_is_valid():
     assert validate_catalog() == {
         "models": 23,
-        "files": 166,
+        "files": 167,
         "training": 80,
-        "inference": 86,
+        "inference": 87,
         "rl": 78,
         "distillation": 1,
     }
@@ -234,6 +234,7 @@ def test_validation_dates_match_completed_live_smokes():
         ("Qwen/Qwen3.8-27B", "long/h200-training-full"): "2026-09-02",
         ("Qwen/Qwen3.8-27B", "long/h200-training-lora"): "2026-09-02",
         ("Qwen/Qwen3.8-27B", "standard/b300-inference-full"): "2026-12-02",
+        ("Qwen/Qwen4-35B-A3B", "long/h200-inference-full"): "2026-12-08",
         ("Qwen/Qwen4-35B-A3B", "standard/h200-inference-full"): "2026-12-08",
         ("Qwen/Qwen3.8-27B", "standard/b300-training-full"): "2026-12-02",
         ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "standard/h200-inference-full"): "2026-12-02",
@@ -310,6 +311,7 @@ def test_files_keep_their_source_sequence_lengths():
         ("Qwen/Qwen3.8-27B", "long", "training"): 262144,
         ("Qwen/Qwen3.8-27B", "standard", "inference"): 65536,
         ("Qwen/Qwen3.8-27B", "standard", "training"): 65536,
+        ("Qwen/Qwen4-35B-A3B", "long", "inference"): 262144,
         ("Qwen/Qwen4-35B-A3B", "standard", "inference"): 65536,
         ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "long", "inference"): 262144,
         ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "long", "training"): 262144,
