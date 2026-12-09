@@ -126,6 +126,10 @@ models:
     training: false
     inference: true
     last_validated: 2026-12-08
+  - id: meta-models/Muse-Spark-Open-816B-A42B
+    training: false
+    inference: true
+    last_validated: null
   - id: Qwen/Qwen3.8-27B
     training: true
     inference: true
