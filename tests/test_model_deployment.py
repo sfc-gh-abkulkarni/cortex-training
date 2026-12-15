@@ -1119,7 +1119,7 @@ def _broken(**changes):
     job = marked_job()
     config = job["sub_jobs"][0]["inference_config"]
     for key, value in changes.items():
-        if key in {"tensor_parallel_size", "max_model_len"}:
+        if key in {"tensor_parallel_size", "pipeline_parallel_size", "max_model_len"}:
             config["vllm_config"][key] = value
         elif key == "model_name":
             job["sub_jobs"][0]["model_name"] = value
@@ -1139,8 +1139,12 @@ def _broken(**changes):
         (_broken(num_replicas=2.5), "num_replicas must be a positive integer"),
         (_broken(num_replicas=True), "num_replicas must be a positive integer"),
         (_broken(vllm_config="tp=2"), "vllm_config must be an object"),
+        (_broken(tensor_parallel_size=0), "tensor_parallel_size must be a positive integer"),
+        (_broken(tensor_parallel_size=1.5), "tensor_parallel_size must be a positive integer"),
+        (_broken(pipeline_parallel_size=0), "pipeline_parallel_size must be a positive integer"),
+        (_broken(pipeline_parallel_size=True), "pipeline_parallel_size must be a positive integer"),
         (_broken(n_gpus=7.0), "inconsistent replica GPU totals"),
-        (_broken(max_model_len=4096.0), "inconsistent sequence lengths"),
+        (_broken(max_model_len=4096.0), r"inconsistent sequence lengths \(max_model_len 4096 != max_seq_len 8192\)"),
         (_broken(model_name=""), "model_name must be a non-empty string"),
         (
             _broken(source_checkpoint_info={"source_job_id": "J", "checkpoint_id": ""}),
@@ -1150,6 +1154,55 @@ def _broken(**changes):
     ],
 )
 def test_metadata_rejects_a_broken_stored_deployment(job, error):
+    with pytest.raises(ValueError, match=error):
+        client_module._model_deployment_metadata(job, DEPLOYMENT_ID)
+
+
+def _sized(vllm_config: dict | None, *, replicas: float, n_gpus: float) -> dict:
+    """A marked job with the given engine sizes and totals; None stores no vllm_config."""
+    job = marked_job()
+    config = job["sub_jobs"][0]["inference_config"]
+    config.update(num_replicas=replicas, n_gpus=n_gpus)
+    if vllm_config is None:
+        config.pop("vllm_config")
+    else:
+        config["vllm_config"] = vllm_config
+    return job
+
+
+@pytest.mark.parametrize(
+    ("vllm_config", "replicas", "n_gpus", "gpus_per_replica"),
+    [
+        ({"speculative_config": {"method": "draft_model", "model": "Qwen/Qwen3-0.6B"}}, 2.0, 2.0, 1),
+        ({"pipeline_parallel_size": 2.0}, 2.0, 4.0, 2),
+        ({"tensor_parallel_size": 2.0, "pipeline_parallel_size": 2.0}, 1.0, 4.0, 4),
+        ({"tensor_parallel_size": None, "pipeline_parallel_size": 2.0}, 1.0, 2.0, 2),
+        (None, 1.0, 2.0, 2),
+    ],
+)
+def test_gpus_per_replica_is_tensor_times_pipeline_parallel_size(vllm_config, replicas, n_gpus, gpus_per_replica):
+    """An unset size is 1; a record with no vllm_config is read from its totals."""
+    out = client_module._model_deployment_metadata(
+        _sized(vllm_config, replicas=replicas, n_gpus=n_gpus), DEPLOYMENT_ID
+    )
+    assert (out["gpus_per_replica"], out["replicas"]) == (gpus_per_replica, int(replicas))
+
+
+@pytest.mark.parametrize(
+    "job,error",
+    [
+        (
+            _sized({"tensor_parallel_size": 2.0, "pipeline_parallel_size": 2.0}, replicas=1.0, n_gpus=2.0),
+            "inconsistent replica GPU totals",
+        ),
+        (
+            _sized({"speculative_config": {"method": "draft_model"}}, replicas=1.0, n_gpus=2.0),
+            r"num_replicas 1 x GPUs per replica 1 != n_gpus 2",
+        ),
+        (_sized(None, replicas=2.0, n_gpus=1.0), "n_gpus 1 isn't divisible by num_replicas 2"),
+    ],
+)
+def test_metadata_rejects_gpu_totals_that_do_not_split_across_replicas(job, error):
     with pytest.raises(ValueError, match=error):
         client_module._model_deployment_metadata(job, DEPLOYMENT_ID)
 

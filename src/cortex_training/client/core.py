@@ -194,6 +194,7 @@ from cortex_training.model_deployment import WIRE_MAX_MODEL_LEN
 from cortex_training.model_deployment import WIRE_MAX_SEQ_LEN
 from cortex_training.model_deployment import WIRE_NUM_REPLICAS
 from cortex_training.model_deployment import WIRE_N_GPUS
+from cortex_training.model_deployment import WIRE_PIPELINE_PARALLEL_SIZE
 from cortex_training.model_deployment import WIRE_SOURCE_CHECKPOINT_INFO
 from cortex_training.model_deployment import WIRE_SOURCE_JOB_ID
 from cortex_training.model_deployment import WIRE_TENSOR_PARALLEL_SIZE
@@ -1959,26 +1960,43 @@ def _model_deployment_metadata(
         _deployment_int(inference_config.get(key), location=f"{WIRE_INFERENCE_CONFIG}.{key}")
         for key in (WIRE_NUM_REPLICAS, WIRE_N_GPUS, WIRE_MAX_SEQ_LEN)
     )
-    if isinstance(vllm_config, dict):
-        vllm_location = f"{WIRE_INFERENCE_CONFIG}.{WIRE_VLLM_CONFIG}"
-        gpus_per_replica, max_model_len = (
-            _deployment_int(vllm_config.get(key), location=f"{vllm_location}.{key}")
-            for key in (WIRE_TENSOR_PARALLEL_SIZE, WIRE_MAX_MODEL_LEN)
+    vllm_location = f"{WIRE_INFERENCE_CONFIG}.{WIRE_VLLM_CONFIG}"
+    if vllm_config is None:
+        # An older client stored no engine options for a PRODUCTION deployment or a
+        # registered version, so GPUs per replica come from the totals.
+        vllm_config = {}
+        if total_gpus % replicas:
+            raise ValueError(
+                f"invalid marked deployment: {WIRE_N_GPUS} {total_gpus} isn't divisible by "
+                f"{WIRE_NUM_REPLICAS} {replicas}"
+            )
+        gpus_per_replica = total_gpus // replicas
+    elif not isinstance(vllm_config, dict):
+        raise ValueError(
+            f"invalid marked deployment: {vllm_location} must be an object"
+        )
+    else:
+        # The server runs each replica on tensor x pipeline parallel GPUs; an unset size is 1.
+        # _job_config._sampling_replica_width applies the same rule to request ints.
+        gpus_per_replica = math.prod(
+            _deployment_int(vllm_config[key], location=f"{vllm_location}.{key}")
+            for key in (WIRE_TENSOR_PARALLEL_SIZE, WIRE_PIPELINE_PARALLEL_SIZE)
+            if vllm_config.get(key) is not None
+        )
+    if vllm_config.get(WIRE_MAX_MODEL_LEN) is not None:
+        max_model_len = _deployment_int(
+            vllm_config[WIRE_MAX_MODEL_LEN], location=f"{vllm_location}.{WIRE_MAX_MODEL_LEN}"
         )
         if max_model_len != max_seq_len:
-            raise ValueError("invalid marked deployment: inconsistent sequence lengths")
-    elif vllm_config is None:
-        # A PRODUCTION deployment or a registered version made by an older client
-        # stores no engine settings, so GPUs per replica come from the totals.
-        if total_gpus % replicas:
-            raise ValueError("invalid marked deployment: inconsistent replica GPU totals")
-        gpus_per_replica = total_gpus // replicas
-    else:
-        raise ValueError(
-            f"invalid marked deployment: {WIRE_INFERENCE_CONFIG}.{WIRE_VLLM_CONFIG} must be an object"
-        )
+            raise ValueError(
+                f"invalid marked deployment: inconsistent sequence lengths ({WIRE_MAX_MODEL_LEN} "
+                f"{max_model_len} != {WIRE_MAX_SEQ_LEN} {max_seq_len})"
+            )
     if total_gpus != replicas * gpus_per_replica:
-        raise ValueError("invalid marked deployment: inconsistent replica GPU totals")
+        raise ValueError(
+            f"invalid marked deployment: inconsistent replica GPU totals ({WIRE_NUM_REPLICAS} "
+            f"{replicas} x GPUs per replica {gpus_per_replica} != {WIRE_N_GPUS} {total_gpus})"
+        )
 
     # The server already admitted this deployment, so admission rules (supported
     # models, GPU minimums and shapes) are not re-checked here: a model or shape
