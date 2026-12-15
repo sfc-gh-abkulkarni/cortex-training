@@ -63,22 +63,28 @@ DEPLOYMENT_GPU_TYPE = "gpu_type"
 DEPLOYMENT_NAME = "name"
 DEPLOYMENT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 MAX_DEPLOYMENT_NAME_LENGTH = 255
-# Keys inside spec.source, and its three source types. A checkpoint source names
+# Keys inside spec.source, and its four source types. A checkpoint source names
 # no model: the server already knows the source job's model, so the client
 # reads it. A registry_model source names a registered Model Registry version
 # by model ([[database.]schema.]name) and version; the server reads its base
-# model from the version.
+# model from the version. An external source names weights imported from a
+# stage and the base model they were trained from.
 SOURCE_TYPE = "type"
 SOURCE_MODEL = "model"
 SOURCE_VERSION = "version"
 SOURCE_JOB_ID = "job_id"
 SOURCE_CHECKPOINT_ID = "checkpoint_id"
+SOURCE_STAGE_PATH = "stage_path"
 SOURCE_TYPE_BASE_MODEL = "base_model"
 SOURCE_TYPE_CHECKPOINT = "checkpoint"
 SOURCE_TYPE_REGISTRY_MODEL = "registry_model"
-SOURCE_TYPES = (SOURCE_TYPE_BASE_MODEL, SOURCE_TYPE_CHECKPOINT, SOURCE_TYPE_REGISTRY_MODEL)
-# Weights imported from a stage. Only read back: this client doesn't create one.
 SOURCE_TYPE_EXTERNAL = "external"
+SOURCE_TYPES = (
+    SOURCE_TYPE_BASE_MODEL,
+    SOURCE_TYPE_CHECKPOINT,
+    SOURCE_TYPE_REGISTRY_MODEL,
+    SOURCE_TYPE_EXTERNAL,
+)
 # Keys inside spec.inference.
 INFERENCE_MAX_SEQ_LEN = "max_seq_len"
 # Keys of the sampling sub-job the server stores for a deployment.
@@ -93,8 +99,10 @@ WIRE_SOURCE_JOB_ID = "source_job_id"
 # Set by the server on a deployment that serves a registered Model Registry
 # version: the version's folders (not its name).
 WIRE_MODEL_REGISTRY = "model_registry"
-# ``POST /deployments`` body keys (registry_model sources).
+# ``POST /deployments`` source keys: a registry_model source's version, and a
+# checkpoint source's job and checkpoint.
 WIRE_REGISTRY_MODEL = "registry_model"
+WIRE_CHECKPOINT = "checkpoint"
 WIRE_REGISTRY_MODEL_NAME = "name"
 WIRE_REGISTRY_MODEL_VERSION = "version"
 WIRE_CHECKPOINT_ID = "checkpoint_id"
@@ -250,7 +258,7 @@ class ModelDeploymentSpec:
         min_replicas: The number of replicas.
         gpus_per_replica: The number of GPUs in each replica: 1, 2, 4, or 8.
         max_seq_len: The maximum sequence length that the deployment serves.
-        source_type: `"base_model"`, `"checkpoint"`, or `"registry_model"`.
+        source_type: `"base_model"`, `"checkpoint"`, `"registry_model"`, or `"external"`.
         gpu_type: The GPU type: `"H200"`, `"B200"`, or `"B300"`.
         source_job_id: For a checkpoint source, the job that the checkpoint belongs to.
         checkpoint_id: For a checkpoint source, the checkpoint to serve. It must be a completed
@@ -261,6 +269,7 @@ class ModelDeploymentSpec:
         registry_version: For a registered source, the model version name.
         deployment_name: The name of a PRODUCTION deployment. `None` for an EVALUATION
             deployment.
+        stage_path: For an external source, the stage folder that holds the weights.
     """
 
     # None for a checkpoint source until create reads it from the source job.
@@ -278,6 +287,8 @@ class ModelDeploymentSpec:
     registry_version: str | None = None
     # A PRODUCTION deployment's name; None for EVALUATION.
     deployment_name: str | None = None
+    # An external source's stage folder.
+    stage_path: str | None = None
 
     @classmethod
     def from_dict(cls, value: Any) -> "ModelDeploymentSpec":
@@ -300,10 +311,12 @@ class ModelDeploymentSpec:
                 `gpus_per_replica` must be at most 8 or a multiple of 8. A `source` of type
                 `checkpoint` has `job_id` and `checkpoint_id` instead of `model`, and the
                 checkpoint must be a completed `weights-only` checkpoint. A `registry_model`
-                source has `model` and `version`. PRODUCTION needs a checkpoint or
-                registered source and a `deployment.name`: a letter or underscore, then
-                letters, digits, underscores, or `$`, at most 255 characters, with no
-                quotes. Registered sources and PRODUCTION require `gpus_per_replica` 1.
+                source has `model` and `version`. An `external` source has `model`, the base
+                model the weights were trained from, and `stage_path`, the stage folder that
+                holds them. PRODUCTION needs a checkpoint or registered source and a
+                `deployment.name`. The name is a letter or
+                underscore, then letters, digits, underscores, or `$`, at most 255
+                characters, with no quotes.
 
         Returns:
             The validated spec.
@@ -370,6 +383,7 @@ class ModelDeploymentSpec:
                 SOURCE_VERSION,
                 SOURCE_JOB_ID,
                 SOURCE_CHECKPOINT_ID,
+                SOURCE_STAGE_PATH,
             },
         )
         source_type = source[SOURCE_TYPE]
@@ -396,6 +410,13 @@ class ModelDeploymentSpec:
                 required={SOURCE_TYPE, SOURCE_MODEL, SOURCE_VERSION},
             )
             string_fields = {key: source[key] for key in (SOURCE_MODEL, SOURCE_VERSION)}
+        elif source_type == SOURCE_TYPE_EXTERNAL:
+            _strict_object(
+                source,
+                location=SPEC_SOURCE,
+                required={SOURCE_TYPE, SOURCE_MODEL, SOURCE_STAGE_PATH},
+            )
+            string_fields = {key: source[key] for key in (SOURCE_MODEL, SOURCE_STAGE_PATH)}
         else:
             raise ValueError(
                 f"{SPEC_SOURCE}.{SOURCE_TYPE} must be one of "
@@ -407,7 +428,7 @@ class ModelDeploymentSpec:
                 raise ValueError(f"{SPEC_SOURCE}.{key} must be a non-empty string")
         # The base model comes from the checkpoint's job or from the version.
         registry = source_type == SOURCE_TYPE_REGISTRY_MODEL
-        if production and source_type == SOURCE_TYPE_BASE_MODEL:
+        if production and source_type not in (SOURCE_TYPE_CHECKPOINT, SOURCE_TYPE_REGISTRY_MODEL):
             raise ValueError(
                 f"a {PRODUCTION_DEPLOYMENT_CLASS} deployment needs a "
                 f"'{SOURCE_TYPE_CHECKPOINT}' or '{SOURCE_TYPE_REGISTRY_MODEL}' source"
@@ -422,6 +443,7 @@ class ModelDeploymentSpec:
         registry_version = string_fields.get(SOURCE_VERSION) if registry else None
         source_job_id = string_fields.get(SOURCE_JOB_ID)
         checkpoint_id = string_fields.get(SOURCE_CHECKPOINT_ID)
+        stage_path = string_fields.get(SOURCE_STAGE_PATH)
         # Which models can be deployed (and how many GPUs each needs) is left to
         # the server, as for ordinary sampling jobs, so new models need no
         # client release.
@@ -469,12 +491,6 @@ class ModelDeploymentSpec:
         # shape fails before anything is sent.
         if gpus_per_replica not in MODEL_DEPLOYMENT_GPU_WIDTHS:
             raise ValueError(f"{gpus_per_replica_location} must be one of 1, 2, 4, or 8")
-        if (registry or production) and gpus_per_replica != 1:
-            # The deployments route takes no per-replica GPU count.
-            raise ValueError(
-                f"{gpus_per_replica_location} must be 1 for a "
-                f"'{SOURCE_TYPE_REGISTRY_MODEL}' source or a {PRODUCTION_DEPLOYMENT_CLASS} deployment"
-            )
         total_gpus = min_replicas * gpus_per_replica
         if total_gpus > 8 and total_gpus % 8 != 0:
             raise ValueError(
@@ -495,6 +511,7 @@ class ModelDeploymentSpec:
             registry_model=registry_model,
             registry_version=registry_version,
             deployment_name=deployment_name,
+            stage_path=stage_path,
         )
 
     @property
@@ -507,7 +524,8 @@ class ModelDeploymentSpec:
 
         Returns:
             A dictionary with the source `type` and its `model`, its `job_id` and
-                `checkpoint_id`, or its registered `model` and `version`.
+                `checkpoint_id`, its registered `model` and `version`, or its `model`
+                and `stage_path`.
         """
         if self.source_type == SOURCE_TYPE_CHECKPOINT:
             return {
@@ -521,7 +539,19 @@ class ModelDeploymentSpec:
                 SOURCE_MODEL: self.registry_model,
                 SOURCE_VERSION: self.registry_version,
             }
+        if self.source_type == SOURCE_TYPE_EXTERNAL:
+            return {
+                SOURCE_TYPE: SOURCE_TYPE_EXTERNAL,
+                SOURCE_MODEL: self.model_name,
+                SOURCE_STAGE_PATH: self.stage_path,
+            }
         return {SOURCE_TYPE: self.source_type, SOURCE_MODEL: self.model_name}
+
+    def _source_read_view(self) -> dict[str, Any]:
+        """The source as reads report it: the server never returns an external source's stage path."""
+        if self.source_type == SOURCE_TYPE_EXTERNAL:
+            return {SOURCE_TYPE: SOURCE_TYPE_EXTERNAL, SOURCE_MODEL: self.model_name}
+        return self.source_to_wire()
 
     def to_public_spec(self) -> dict[str, Any]:
         """Return the spec in the JSON form that `from_dict` accepts.
@@ -543,48 +573,30 @@ class ModelDeploymentSpec:
             SPEC_INFERENCE: {INFERENCE_MAX_SEQ_LEN: self.max_seq_len},
         }
 
-    def _to_create_job_body(self) -> dict[str, Any]:
-        """Build the single-sampling-job CreateJob request body for a deployment."""
-        # Imported here: the client imports this module.
-        from cortex_training.client import SubJobConfig
-
-        if not self.model_name:
-            raise ValueError(
-                "model_name is required; for a checkpoint source, create_model_deployment "
-                "reads it from the source job"
-            )
-        sub_job = SubJobConfig.sampling_job(
-            model_name=self.model_name,
-            max_seq_len=self.max_seq_len,
-            n_gpus=self.total_gpus,
-            extra_sampling={
-                WIRE_DEPLOYMENT_CLASS: self.deployment_class,
-                WIRE_NUM_REPLICAS: self.min_replicas,
-                WIRE_VLLM_CONFIG: {
-                    WIRE_TENSOR_PARALLEL_SIZE: self.gpus_per_replica,
-                    WIRE_MAX_MODEL_LEN: self.max_seq_len,
-                },
-            },
-            source_checkpoint_info=(
-                {
-                    WIRE_SOURCE_JOB_ID: self.source_job_id,
-                    WIRE_CHECKPOINT_ID: self.checkpoint_id,
-                }
-                if self.source_type == SOURCE_TYPE_CHECKPOINT
-                else None
-            ),
-        )
-        sub_job.validate()
-        return {
-            "idle_timeout_seconds": 0,
-            JOB_FIELD_HARDWARE: self.gpu_type,
-            "sub_job_configs": [sub_job.to_wire()],
-        }
-
     def _to_deployments_body(self) -> dict[str, Any]:
-        """Build the ``POST /deployments`` body for a registry_model source."""
-        if self.source_type != SOURCE_TYPE_REGISTRY_MODEL:
-            raise ValueError(f"only a '{SOURCE_TYPE_REGISTRY_MODEL}' source uses the deployments route")
+        """Build the ``POST /deployments`` body."""
+        if self.source_type == SOURCE_TYPE_REGISTRY_MODEL:
+            source: dict[str, Any] = {
+                SOURCE_TYPE: SOURCE_TYPE_REGISTRY_MODEL,
+                WIRE_REGISTRY_MODEL: {
+                    WIRE_REGISTRY_MODEL_NAME: self.registry_model,
+                    WIRE_REGISTRY_MODEL_VERSION: self.registry_version,
+                },
+            }
+        else:
+            if not self.model_name:
+                raise ValueError(
+                    "model_name is required; for a checkpoint source, create_model_deployment "
+                    "reads it from the source job"
+                )
+            source = {SOURCE_TYPE: self.source_type, SOURCE_MODEL: self.model_name}
+            if self.source_type == SOURCE_TYPE_CHECKPOINT:
+                source[WIRE_CHECKPOINT] = {
+                    SOURCE_JOB_ID: self.source_job_id,
+                    SOURCE_CHECKPOINT_ID: self.checkpoint_id,
+                }
+            elif self.source_type == SOURCE_TYPE_EXTERNAL:
+                source[SOURCE_STAGE_PATH] = self.stage_path
         deployment = {
             DEPLOYMENT_CLASS: self.deployment_class,
             DEPLOYMENT_MIN_REPLICAS: self.min_replicas,
@@ -592,17 +604,14 @@ class ModelDeploymentSpec:
         }
         if self.deployment_name:
             deployment[DEPLOYMENT_NAME] = self.deployment_name
-        return {
-            SPEC_DEPLOYMENT: deployment,
-            SPEC_SOURCE: {
-                SOURCE_TYPE: SOURCE_TYPE_REGISTRY_MODEL,
-                WIRE_REGISTRY_MODEL: {
-                    WIRE_REGISTRY_MODEL_NAME: self.registry_model,
-                    WIRE_REGISTRY_MODEL_VERSION: self.registry_version,
-                },
+        inference = {
+            INFERENCE_MAX_SEQ_LEN: self.max_seq_len,
+            WIRE_VLLM_CONFIG: {
+                WIRE_TENSOR_PARALLEL_SIZE: self.gpus_per_replica,
+                WIRE_MAX_MODEL_LEN: self.max_seq_len,
             },
-            SPEC_INFERENCE: {INFERENCE_MAX_SEQ_LEN: self.max_seq_len},
         }
+        return {SPEC_DEPLOYMENT: deployment, SPEC_SOURCE: source, SPEC_INFERENCE: inference}
 
 
 def _check_gateway_option(spec: ModelDeploymentSpec, gateway: str | None) -> None:
@@ -614,19 +623,12 @@ def _check_gateway_option(spec: ModelDeploymentSpec, gateway: str | None) -> Non
 def _check_registration_options(
     spec: ModelDeploymentSpec, *, register: bool, model: str | None, version: str | None
 ) -> None:
-    """Refuse registration options ``spec`` can't use, or GPUs per replica it can't register (raises ValueError)."""
+    """Refuse registration options ``spec`` can't use (raises ValueError)."""
     registers = spec.source_type == SOURCE_TYPE_CHECKPOINT and (
         register or spec.deployment_class == PRODUCTION_DEPLOYMENT_CLASS
     )
     if register and not registers:
         raise ValueError("register needs a spec whose source.type is 'checkpoint'")
-    if registers and spec.gpus_per_replica != 1:
-        # The registered version is deployed through the deployments route, which
-        # takes no per-replica GPU count.
-        raise ValueError(
-            f"{SPEC_DEPLOYMENT}.{DEPLOYMENT_GPUS_PER_REPLICA} must be 1 when the checkpoint is "
-            "registered"
-        )
     if (model is not None or version is not None) and not registers:
         raise ValueError(
             "model and version name the version a checkpoint is registered as, so they need a "

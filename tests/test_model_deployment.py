@@ -115,23 +115,13 @@ def marked_job(
 
 @pytest.mark.parametrize("model,gpus", MODEL_MINIMUMS.items())
 def test_spec_accepts_every_supported_model_at_sampling_minimum(model, gpus):
-    spec = ModelDeploymentSpec.from_dict(deployment_spec(model=model, gpus=gpus))
-    body = spec._to_create_job_body()
-    inference = body["sub_job_configs"][0]["inference_config"]
+    body = ModelDeploymentSpec.from_dict(deployment_spec(model=model, gpus=gpus))._to_deployments_body()
 
-    assert body["idle_timeout_seconds"] == 0
-    assert body["hardware"] == "H200"
-    assert inference == {
+    assert body["deployment"] == {"class": "EVALUATION", "min_replicas": 1, "gpu_type": "H200"}
+    assert body["inference"] == {
         "max_seq_len": 8192,
-        "n_gpus": gpus,
-        "deployment_class": "EVALUATION",
-        "num_replicas": 1,
-        "vllm_config": {
-            "tensor_parallel_size": gpus,
-            "max_model_len": 8192,
-        },
+        "vllm_config": {"tensor_parallel_size": gpus, "max_model_len": 8192},
     }
-    assert "max_inflight_choices" not in inference
 
 
 def test_spec_accepts_primary_design_compute_shape_and_gpu_type():
@@ -140,7 +130,7 @@ def test_spec_accepts_primary_design_compute_shape_and_gpu_type():
     assert spec.min_replicas == 3
     assert spec.gpus_per_replica == 2
     assert spec.gpu_type == "H200"
-    assert spec._to_create_job_body()["hardware"] == "H200"
+    assert spec._to_deployments_body()["deployment"]["gpu_type"] == "H200"
 
 
 def test_spec_rejects_the_retired_capacity_replica_shape():
@@ -196,16 +186,13 @@ def test_spec_unknown_gpu_type_error_names_the_spec_field():
 def test_checkpoint_spec_translates_only_public_checkpoint_identity():
     spec = ModelDeploymentSpec.from_dict(checkpoint_spec())
     assert spec.model_name is None
-    body = replace(spec, model_name="Qwen/Qwen3-1.7B")._to_create_job_body()
-    sub_job = body["sub_job_configs"][0]
+    body = replace(spec, model_name="Qwen/Qwen3-1.7B")._to_deployments_body()
 
-    assert sub_job["model_name"] == "Qwen/Qwen3-1.7B"
-    assert sub_job["source_checkpoint_info"] == {
-        "source_job_id": "source-training-job",
-        "checkpoint_id": "cp_completed_weights_only",
+    assert body["source"] == {
+        "type": "checkpoint",
+        "model": "Qwen/Qwen3-1.7B",
+        "checkpoint": {"job_id": "source-training-job", "checkpoint_id": "cp_completed_weights_only"},
     }
-    assert sub_job["inference_config"]["n_gpus"] == 6
-    assert "source_stage_info" not in sub_job["source_checkpoint_info"]
 
 
 @pytest.mark.parametrize(
@@ -414,18 +401,35 @@ def client() -> CortexTrainingClient:
     # disabled service routes are covered in test_deployment_records.py.
     instance._read_deployment_record = MagicMock(return_value=None)
     instance._list_deployment_records = MagicMock(return_value=None)
+    # A drop by ID that the deployments route doesn't know, as for a deployment
+    # created before the service recorded which jobs are deployments, falls back
+    # to the job.
+    instance._session.delete = MagicMock(
+        return_value=_server_error_response(
+            404, {"code": "517601", "message": "Deployment not found"}
+        )
+    )
     return instance
 
 
-def test_client_create_model_deployment_posts_existing_create_job_shape():
-    instance = client()
+def ok_response(body: dict) -> MagicMock:
     response = MagicMock()
     response.status_code = 200
-    response.json.return_value = {"job_id": JOB_ID}
+    response.json.return_value = body
     response.raise_for_status.return_value = None
-    instance._session = MagicMock()
-    instance._session.post.return_value = response
+    return response
 
+
+def posting_client() -> CortexTrainingClient:
+    """A client whose POSTs succeed with the backing job's ID."""
+    instance = client()
+    instance._session = MagicMock()
+    instance._session.post.return_value = ok_response({"job_id": JOB_ID, "model_id": DEPLOYMENT_ID})
+    return instance
+
+
+def test_client_create_model_deployment_posts_the_deployments_body():
+    instance = posting_client()
     instance.get_job = MagicMock(return_value=source_training_job())
 
     metadata = instance.create_model_deployment(checkpoint_spec())
@@ -436,23 +440,99 @@ def test_client_create_model_deployment_posts_existing_create_job_shape():
     assert metadata["status"] == "PENDING"
     assert "job_id" not in metadata
     assert "sub_jobs" not in metadata
-    posted = instance._session.post.call_args.kwargs["json"]
-    assert posted["idle_timeout_seconds"] == 0
-    assert len(posted["sub_job_configs"]) == 1
-    assert posted["sub_job_configs"][0]["job_type"] == "sampling"
-    assert posted["sub_job_configs"][0]["model_name"] == "Qwen/Qwen3-1.7B"
+    assert instance._session.post.call_args.args[0] == f"{instance._prefix}/deployments"
+    assert instance._session.post.call_args.kwargs["json"] == {
+        "deployment": {"class": "EVALUATION", "min_replicas": 3, "gpu_type": "H200"},
+        "source": {
+            "type": "checkpoint",
+            "model": "Qwen/Qwen3-1.7B",
+            "checkpoint": {"job_id": "source-training-job", "checkpoint_id": "cp_completed_weights_only"},
+        },
+        "inference": {"max_seq_len": 8192, "vllm_config": {"tensor_parallel_size": 2, "max_model_len": 8192}},
+    }
+
+
+def test_create_of_a_base_model_posts_the_model_and_its_replica_shape():
+    instance = posting_client()
+
+    instance.create_model_deployment(deployment_spec(replicas=2, gpus=4, max_seq_len=4096))
+
+    assert instance._session.post.call_args.kwargs["json"] == {
+        "deployment": {"class": "EVALUATION", "min_replicas": 2, "gpu_type": "H200"},
+        "source": {"type": "base_model", "model": "Qwen/Qwen3-1.7B"},
+        "inference": {"max_seq_len": 4096, "vllm_config": {"tensor_parallel_size": 4, "max_model_len": 4096}},
+    }
+
+
+def external_spec() -> dict:
+    value = deployment_spec()
+    value["source"] = {"type": "external", "model": "Qwen/Qwen3-8B", "stage_path": "@DB.SCH.IMPORT/run7"}
+    return value
+
+
+def test_create_of_external_weights_posts_the_stage_path_and_does_not_echo_it():
+    instance = posting_client()
+
+    metadata = instance.create_model_deployment(external_spec())
+
+    assert instance._session.post.call_args.kwargs["json"]["source"] == {
+        "type": "external",
+        "model": "Qwen/Qwen3-8B",
+        "stage_path": "@DB.SCH.IMPORT/run7",
+    }
+    assert metadata["model_source"] == {"type": "external", "model": "Qwen/Qwen3-8B"}
+
+
+@pytest.mark.parametrize("missing", ["model", "stage_path"])
+def test_external_spec_requires_model_and_stage_path(missing):
+    value = external_spec()
+    del value["source"][missing]
+    with pytest.raises(ValueError, match="missing required field"):
+        ModelDeploymentSpec.from_dict(value)
+
+
+def test_external_spec_round_trips_and_is_evaluation_only():
+    assert ModelDeploymentSpec.from_dict(external_spec()).to_public_spec()["source"] == external_spec()["source"]
+    production = external_spec()
+    production["deployment"].update({"class": "PRODUCTION", "name": "BOT"})
+    with pytest.raises(ValueError, match="needs a 'checkpoint' or 'registry_model' source"):
+        ModelDeploymentSpec.from_dict(production)
+
+
+def feature_disabled() -> requests.exceptions.HTTPError:
+    return requests.exceptions.HTTPError(
+        response=_server_error_response(
+            403, {"code": "517600", "message": "Neutrino deployments API is not enabled for this account"}
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [deployment_spec(), checkpoint_spec(), external_spec()],
+    ids=["base_model", "checkpoint", "external"],
+)
+def test_create_raises_the_refusal_where_the_deployments_route_is_off(spec):
+    instance = client()
+    instance.get_job = MagicMock(return_value=source_training_job())
+    instance._send = MagicMock(side_effect=feature_disabled())
+
+    with pytest.raises(RuntimeError, match="HTTP 403 \\(517600\\)"):
+        instance.create_model_deployment(spec)
+    instance._send.assert_called_once()
+    assert instance._send.call_args.args[1].endswith("/deployments")
 
 
 def test_create_fails_without_posting_when_the_source_job_has_no_training_model():
     instance = client()
-    instance.create_job_from_body = MagicMock()
+    instance._session.post = MagicMock()
     instance.get_job = MagicMock(
         return_value={"job_id": "source-training-job", "sub_jobs": [{"job_type": "sampling"}]}
     )
 
     with pytest.raises(ValueError, match="has no training sub-job model_name"):
         instance.create_model_deployment(checkpoint_spec())
-    instance.create_job_from_body.assert_not_called()
+    instance._session.post.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -472,7 +552,7 @@ def test_create_fails_without_posting_when_the_source_job_has_no_training_model(
 )
 def test_client_revalidates_directly_constructed_spec_before_post(overrides, error):
     instance = client()
-    instance.create_job_from_body = MagicMock()
+    instance._session.post = MagicMock()
     fields = {
         "model_name": "Qwen/Qwen3-1.7B",
         "min_replicas": 1,
@@ -487,7 +567,7 @@ def test_client_revalidates_directly_constructed_spec_before_post(overrides, err
     # rejected rather than coerced (e.g. "bogus" -> "checkpoint", None -> "None").
     with pytest.raises(ValueError, match=error):
         instance.create_model_deployment(invalid)
-    instance.create_job_from_body.assert_not_called()
+    instance._session.post.assert_not_called()
 
 
 def test_source_to_wire_passes_values_through_unchanged():
@@ -522,13 +602,13 @@ def test_source_to_wire_passes_values_through_unchanged():
 )
 def test_client_rejects_the_same_bad_sources_given_as_a_dict(source, error):
     instance = client()
-    instance.create_job_from_body = MagicMock()
+    instance._session.post = MagicMock()
     value = deployment_spec()
     value["source"] = source
 
     with pytest.raises(ValueError, match=error):
         instance.create_model_deployment(value)
-    instance.create_job_from_body.assert_not_called()
+    instance._session.post.assert_not_called()
 
 
 def test_client_list_returns_sanitized_deployments_without_changing_list_jobs():
@@ -636,13 +716,10 @@ def test_drop_rejects_non_deployment_job():
     instance.cancel_job.assert_not_called()
 
 
-def test_drop_sends_the_delete_when_direct_get_says_job_not_found():
+def test_drop_sends_the_delete_without_reading_the_job():
     """The role may own the deployment's record without seeing its job."""
     instance = client()
-    response = _server_error_response(404, {"code": "517601"})
-    instance.get_job = MagicMock(
-        side_effect=requests.exceptions.HTTPError(response=response)
-    )
+    instance.get_job = MagicMock()
     instance.cancel_job = MagicMock()
     instance._send = MagicMock()
 
@@ -650,12 +727,24 @@ def test_drop_sends_the_delete_when_direct_get_says_job_not_found():
         "deployment": DEPLOYMENT_ID,
         "dropped": True,
     }
-    instance.get_job.assert_called_once_with(
-        JOB_ID, _retry_on=client_module._is_transient_unless_job_not_found
-    )
     instance._send.assert_called_once_with(
-        "DELETE", f"{instance._prefix}/deployments/{DEPLOYMENT_ID}"
+        "DELETE",
+        f"{instance._prefix}/deployments/{DEPLOYMENT_ID}",
+        retry_on=client_module._is_transient_unless_job_not_found,
     )
+    instance.get_job.assert_not_called()
+    instance.cancel_job.assert_not_called()
+
+
+def test_drop_of_a_deployment_neither_route_finds_says_so():
+    instance = client()
+    instance.get_job = MagicMock(
+        side_effect=requests.exceptions.HTTPError(response=_server_error_response(404, {"code": "517601"}))
+    )
+    instance.cancel_job = MagicMock()
+
+    with pytest.raises(RuntimeError, match="was not found in DB.SCH, or the current role can't see it"):
+        instance.drop_model_deployment(DEPLOYMENT_ID)
     instance.cancel_job.assert_not_called()
 
 
@@ -887,7 +976,7 @@ def test_download_stdout_and_metrics_flatten_internal_sub_job_directories(
     assert SUB_JOB_ID not in repr((logs, metrics))
 
 
-def test_documented_deployment_json_translates_to_create_job_body():
+def test_documented_deployment_json_translates_to_the_deployments_body():
     """The documented checkpoint deployment.json example; the model comes from the source job."""
     spec = ModelDeploymentSpec.from_dict(
         {
@@ -906,26 +995,14 @@ def test_documented_deployment_json_translates_to_create_job_body():
         }
     )
 
-    assert replace(spec, model_name="Qwen/Qwen3-1.7B")._to_create_job_body() == {
-        "idle_timeout_seconds": 0,
-        "hardware": "H200",
-        "sub_job_configs": [
-            {
-                "job_type": "sampling",
-                "model_name": "Qwen/Qwen3-1.7B",
-                "inference_config": {
-                    "max_seq_len": 8192,
-                    "n_gpus": 6,
-                    "deployment_class": "EVALUATION",
-                    "num_replicas": 3,
-                    "vllm_config": {"tensor_parallel_size": 2, "max_model_len": 8192},
-                },
-                "source_checkpoint_info": {
-                    "source_job_id": "SOURCE_TRAINING_JOB_UUID",
-                    "checkpoint_id": "cp_RETURNED_BY_SAVE",
-                },
-            }
-        ],
+    assert replace(spec, model_name="Qwen/Qwen3-1.7B")._to_deployments_body() == {
+        "deployment": {"class": "EVALUATION", "min_replicas": 3, "gpu_type": "H200"},
+        "source": {
+            "type": "checkpoint",
+            "model": "Qwen/Qwen3-1.7B",
+            "checkpoint": {"job_id": "SOURCE_TRAINING_JOB_UUID", "checkpoint_id": "cp_RETURNED_BY_SAVE"},
+        },
+        "inference": {"max_seq_len": 8192, "vllm_config": {"tensor_parallel_size": 2, "max_model_len": 8192}},
     }
 
 
@@ -1357,15 +1434,13 @@ def test_describe_redacts_backing_job_id_from_http_errors():
 def test_create_leaves_model_support_to_the_server():
     # The server decides which models are supported,
     # so a model this client has never heard of is sent, not rejected locally.
-    instance = client()
-    instance.create_job_from_body = MagicMock(return_value={"job_id": JOB_ID})
+    instance = posting_client()
     value = deployment_spec()
     value["source"]["model"] = "Qwen/Qwen3-72B"
 
     instance.create_model_deployment(value)
 
-    [sub_job] = instance.create_job_from_body.call_args.args[0]["sub_job_configs"]
-    assert sub_job["model_name"] == "Qwen/Qwen3-72B"
+    assert instance._session.post.call_args.kwargs["json"]["source"]["model"] == "Qwen/Qwen3-72B"
 
 
 def test_list_reports_deployments_with_models_and_shapes_this_client_does_not_know():
@@ -1490,24 +1565,25 @@ def _server_error_response(status_code: int, body: dict) -> requests.Response:
     return response
 
 
-def test_drop_of_missing_deployment_makes_one_lookup(monkeypatch):
+def test_drop_of_missing_deployment_makes_one_delete_and_one_lookup(monkeypatch):
     # Transport level: the real get_job/_send path, not a mocked get_job.
     monkeypatch.setattr(client_module.time, "sleep", lambda *_: None)
     instance = client()
     instance._session = MagicMock()
+    instance._session.delete.return_value = _server_error_response(
+        404,
+        {"code": "517601", "message": f"Deployment {DEPLOYMENT_ID} is not found or not authorized in SCH"},
+    )
     instance._session.get.return_value = _server_error_response(
         404,
         {"code": "517601", "message": f"Training job {JOB_ID} not found in SCH"},
     )
-    instance._session.delete.return_value = _server_error_response(200, {})
     instance.cancel_job = MagicMock()
 
-    assert instance.drop_model_deployment(DEPLOYMENT_ID) == {
-        "deployment": DEPLOYMENT_ID,
-        "dropped": True,
-    }
+    with pytest.raises(RuntimeError, match="was not found in DB.SCH"):
+        instance.drop_model_deployment(DEPLOYMENT_ID)
+    assert instance._session.delete.call_count == 1
     assert instance._session.get.call_count == 1
-    instance._session.delete.assert_called_once()
     instance.cancel_job.assert_not_called()
 
 
@@ -1515,15 +1591,16 @@ def test_drop_still_retries_a_routing_404_without_the_job_not_found_code(monkeyp
     monkeypatch.setattr(client_module.time, "sleep", lambda *_: None)
     instance = client()
     instance._session = MagicMock()
-    ready = MagicMock(status_code=200)
-    ready.json.return_value = marked_job()
-    ready.raise_for_status = MagicMock()
-    instance._session.get.side_effect = [_server_error_response(404, {"message": "no route"}), ready]
+    instance._session.delete.side_effect = [
+        _server_error_response(404, {"message": "no route"}),
+        ok_response({}),
+    ]
     instance.cancel_job = MagicMock()
 
     assert instance.drop_model_deployment(DEPLOYMENT_ID)["dropped"] is True
-    assert instance._session.get.call_count == 2
-    instance.cancel_job.assert_called_once_with(JOB_ID)
+    assert instance._session.delete.call_count == 2
+    instance._session.get.assert_not_called()
+    instance.cancel_job.assert_not_called()
 
 
 def test_other_lookups_keep_retrying_job_not_found_404s_for_a_just_created_job(monkeypatch):
@@ -1718,7 +1795,7 @@ def test_create_errors_keep_gs_message_but_not_the_url_or_raw_body():
             400, {"code": "517602", "message": "Unsupported model for a model deployment: x/y"}
         ),
     )
-    instance.create_job_from_body = MagicMock(side_effect=error)
+    instance._send = MagicMock(side_effect=error)
 
     with pytest.raises(RuntimeError) as exc_info:
         instance.create_model_deployment(deployment_spec(model="x/y"))

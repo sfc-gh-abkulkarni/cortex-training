@@ -15,10 +15,11 @@
 
 """Deploy a model and stream a chat completion from its OpenAI-compatible endpoint.
 
-Creates a model deployment from a spec (a base model or a weights-only
-checkpoint), waits until it is READY, streams one reply, and drops the
-deployment unless ``keep_deployment=True``. Pass ``deployment=sf-ct-<UUID>`` to
-call a deployment that is already running instead of creating one.
+Creates a model deployment from a spec (a base model, a weights-only
+checkpoint, or weights imported from a stage), waits until it is READY,
+streams one reply, and drops the deployment unless ``keep_deployment=True``.
+Pass ``deployment=sf-ct-<UUID>`` to call a deployment that is already running
+instead of creating one.
 """
 
 from __future__ import annotations
@@ -190,7 +191,7 @@ def _drop(client: Any, deployment_id: str) -> None:
     if dropped.get("dropped"):
         logger.info("Dropped %s", deployment_id)
     else:
-        # FAILED or TERMINATED: it holds no GPUs and cannot be dropped.
+        # A FAILED or TERMINATED deployment the service can't end: it holds no GPUs.
         logger.info("%s is %s and holds no GPUs", deployment_id, dropped.get("status"))
 
 if __name__ == "__main__":
