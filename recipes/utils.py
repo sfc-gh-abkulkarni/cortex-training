@@ -501,17 +501,11 @@ class TrainSequence:
     advantage: float | None = None
     # The row's media items, for a supervised row whose placeholder tokens are already in input_ids.
     media: RowMedia | None = None
-    # Sampler log-probabilities aligned with ``loss_mask``, sent as ``context["old_log_probs_shifted"]``.
-    logprobs: list[float] | None = None
 
     def __post_init__(self) -> None:
         if len(self.loss_mask) != len(self.input_ids):
             raise ValueError(
                 f"loss_mask ({len(self.loss_mask)}) and input_ids ({len(self.input_ids)}) must have the same length"
-            )
-        if self.logprobs is not None and len(self.logprobs) != len(self.input_ids):
-            raise ValueError(
-                f"logprobs ({len(self.logprobs)}) and input_ids ({len(self.input_ids)}) must have the same length"
             )
 
 
@@ -556,37 +550,99 @@ def sequence_from_conversation(
     return TrainSequence(input_ids=token_ids, loss_mask=next_token_loss_mask(token_weights))
 
 
-def sampled_logprobs_from_result(
-    result: Mapping[str, Any],
-    sampled_tokens: Sequence[int],
-) -> list[float] | None:
-    """Extract one sampler log-probability per token in ``sampled_tokens``, or ``None`` if absent.
+def _entry_logprob(entry: Any, where: str) -> float:
+    if isinstance(entry, dict):
+        if "logprob" not in entry:
+            raise ValueError(
+                f"{where}: logprob entry has no 'logprob' field: {sorted(entry)[:5]}"
+            )
+        return float(entry["logprob"])
+    if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+        return float(entry)
+    raise ValueError(f"{where}: unexpected logprob entry {type(entry).__name__}")
+
+
+def _position_logprob(position: Any, token_id: int, where: str) -> float:
+    """Logprob of ``token_id`` from one vLLM position (float or ``{token_id: {"logprob": ...}}``)."""
+    if isinstance(position, (int, float)) and not isinstance(position, bool):
+        return float(position)
+    if not isinstance(position, dict):
+        raise ValueError(
+            f"{where}: expected a {{token_id: logprob}} mapping or float, got {type(position).__name__}"
+        )
+    entry = position.get(token_id)
+    if entry is None:
+        entry = position.get(str(token_id))
+    if entry is None:
+        raise ValueError(
+            f"{where}: token {token_id} is missing from the returned logprobs"
+        )
+    return _entry_logprob(entry, where)
+
+
+def _check_logprobs(values: Sequence[float], where: str) -> None:
+    for value in values:
+        if not math.isfinite(value) or value > 0.0:
+            raise ValueError(
+                f"{where}: log-probability {value} is not finite and non-positive"
+            )
+
+
+def sampled_token_logprobs(
+    result: Mapping[str, Any], where: str = "rollout"
+) -> list[float]:
+    """The sampler's logprob of each generated token, from ``logprobs: 0``.
 
     Accepts both the compact ``list[float]`` returned with ``return_sampled_logprobs_only=True``
     and the per-position ``{token_id: {"logprob": float}}`` dicts returned by vLLM ``logprobs``.
     """
-    raw = result.get("logprobs")
-    if raw is None:
-        return None
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
-        raise ValueError(f"generate result logprobs must be a sequence, got {type(raw).__name__}")
-    if len(raw) != len(sampled_tokens):
+    positions = result.get("logprobs")
+    if positions is None:
         raise ValueError(
-            f"generate result returned {len(raw)} logprobs for {len(sampled_tokens)} sampled tokens"
+            f"{where}: generate result has no 'logprobs'; request it with logprobs=0"
         )
-    out: list[float] = []
-    for index, (token, entry) in enumerate(zip(sampled_tokens, raw)):
-        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
-            out.append(float(entry))
-            continue
-        if isinstance(entry, Mapping):
-            picked = entry.get(token)
-            if picked is None:
-                picked = entry.get(str(token))
-            if isinstance(picked, Mapping) and "logprob" in picked:
-                out.append(float(picked["logprob"]))
-                continue
-        raise ValueError(f"generate result logprobs[{index}] has no logprob for token {token}")
+    if not isinstance(positions, Sequence) or isinstance(positions, (str, bytes)):
+        raise ValueError(
+            f"{where}: generate result 'logprobs' must be a sequence, got {type(positions).__name__}"
+        )
+    token_ids = [int(token) for token in result.get("token_ids") or []]
+    if len(positions) != len(token_ids):
+        raise ValueError(
+            f"{where}: {len(positions)} logprob positions for {len(token_ids)} generated tokens"
+        )
+    values = [
+        _position_logprob(position, token, where)
+        for position, token in zip(positions, token_ids)
+    ]
+    _check_logprobs(values, where)
+    return values
+
+
+def shifted_rollout_logprobs(
+    prompt_len: int,
+    sampled_logprobs: Sequence[float],
+) -> list[float]:
+    """Align per-token rollout logprobs with ``sequence_from_rollout``'s ``loss_mask``."""
+    if prompt_len <= 0:
+        raise ValueError("prompt_len must be positive")
+    if len(sampled_logprobs) == 0:
+        raise ValueError("sampled_logprobs must be non-empty")
+    return [0.0] * (prompt_len - 1) + [float(lp) for lp in sampled_logprobs] + [0.0]
+
+
+def shifted_tensor(rows: Sequence[Sequence[float]], loss_mask: torch.Tensor) -> torch.Tensor:
+    """Pad per-row prediction-aligned logprobs to the collated batch width."""
+    if loss_mask.ndim != 2 or loss_mask.shape[0] != len(rows):
+        raise ValueError(
+            f"loss_mask {tuple(loss_mask.shape)} does not match {len(rows)} logprob rows"
+        )
+    out = torch.zeros(loss_mask.shape, dtype=torch.float32)
+    for row, values in enumerate(rows):
+        if len(values) > loss_mask.shape[1]:
+            raise ValueError(
+                f"row {row} has {len(values)} logprobs, exceeding batch width {loss_mask.shape[1]}"
+            )
+        out[row, : len(values)] = torch.tensor(list(values), dtype=torch.float32)
     return out
 
 
@@ -594,8 +650,6 @@ def sequence_from_rollout(
     prompt_tokens: Sequence[int],
     sampled_tokens: Sequence[int],
     advantage: float = 0.0,
-    *,
-    sampled_logprobs: Sequence[float] | None = None,
 ) -> TrainSequence:
     if len(prompt_tokens) == 0:
         raise ValueError("prompt_tokens must be non-empty")
@@ -604,14 +658,7 @@ def sequence_from_rollout(
 
     tokens = [int(token) for token in prompt_tokens] + [int(token) for token in sampled_tokens]
     loss_mask = [0.0] * (len(prompt_tokens) - 1) + [1.0] * len(sampled_tokens) + [0.0]
-    logprobs: list[float] | None = None
-    if sampled_logprobs is not None:
-        if len(sampled_logprobs) != len(sampled_tokens):
-            raise ValueError(
-                f"sampled_logprobs ({len(sampled_logprobs)}) must match sampled_tokens ({len(sampled_tokens)})"
-            )
-        logprobs = [0.0] * (len(prompt_tokens) - 1) + [float(lp) for lp in sampled_logprobs] + [0.0]
-    return TrainSequence(input_ids=tokens, loss_mask=loss_mask, advantage=advantage, logprobs=logprobs)
+    return TrainSequence(input_ids=tokens, loss_mask=loss_mask, advantage=advantage)
 
 
 def collate(
@@ -627,9 +674,6 @@ def collate(
     with_advantages = sequences[0].advantage is not None
     if any((sequence.advantage is not None) != with_advantages for sequence in sequences):
         raise ValueError("collate cannot mix sequences with and without an advantage")
-    with_logprobs = sequences[0].logprobs is not None
-    if any((sequence.logprobs is not None) != with_logprobs for sequence in sequences):
-        raise ValueError("collate cannot mix sequences with and without logprobs")
 
     longest = max(len(sequence.input_ids) for sequence in sequences)
     if longest > max_seq_len:
@@ -645,7 +689,6 @@ def collate(
     attention_mask: list[list[int]] = []
     advantages: list[list[float]] = []
     loss_mask: list[list[float]] = []
-    old_log_probs: list[list[float]] = []
 
     for sequence in sequences:
         padding = width - len(sequence.input_ids)
@@ -655,9 +698,6 @@ def collate(
         loss_mask.append(mask)
         if with_advantages:
             advantages.append([sequence.advantage if weight > 0.0 else 0.0 for weight in mask])
-        if with_logprobs:
-            assert sequence.logprobs is not None
-            old_log_probs.append([float(lp) for lp in sequence.logprobs] + [0.0] * padding)
 
     kwargs: dict[str, Any] = dict(
         input_ids=torch.tensor(input_ids, dtype=torch.long),
@@ -677,8 +717,6 @@ def collate(
     )
     if with_advantages:
         context["advantages"] = torch.tensor(advantages, dtype=torch.float32)
-    if with_logprobs:
-        context["old_log_probs_shifted"] = torch.tensor(old_log_probs, dtype=torch.float32)
 
     return kwargs, context
 
