@@ -26,7 +26,7 @@ from recipes.utils import discard_router_replay
 from recipes.utils import build_job
 from recipes.utils import encoded_media_batch
 from recipes.utils import forward_backward_step
-from recipes.utils import generate_in_chunks
+from recipes.utils import generate_results
 from recipes.utils import inference_job_args
 from recipes.utils import log_saved_checkpoints
 from recipes.utils import model_slug
@@ -395,7 +395,7 @@ def train(config: Config, task: Task) -> None:
                     sample_ids_D,
                 )
 
-            results_D = generate_in_chunks(
+            results_D = generate_results(
                 client,
                 job_id,
                 prompts_D,

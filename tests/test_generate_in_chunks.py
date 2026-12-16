@@ -1,7 +1,7 @@
 # Copyright 2025 Snowflake Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for chunked multimodal /generate requests."""
+"""Unit tests for chunked concurrent /generate requests (by prompt count and media count)."""
 
 from __future__ import annotations
 
@@ -15,17 +15,15 @@ from cortex_training.model_input import ImageChunk
 from cortex_training.model_input import ModelInput
 from recipes.rl_quickstart import runner
 from recipes.utils import MediaPrompt
-from recipes.utils import generate_in_chunks
+from recipes.utils import generate_results
 
 
-def _image_prompt(tag: bytes = b"img") -> ModelInput:
-    return ModelInput(
-        chunks=[
-            EncodedTextChunk(tokens=[1, 2]),
-            ImageChunk(data=tag, format="png"),
-            EncodedTextChunk(tokens=[3]),
-        ]
-    )
+def _image_prompt(*tags: bytes) -> ModelInput:
+    chunks: list = [EncodedTextChunk(tokens=[1, 2])]
+    for tag in tags:
+        chunks.append(ImageChunk(data=tag, format="png"))
+    chunks.append(EncodedTextChunk(tokens=[3]))
+    return ModelInput(chunks=chunks)
 
 
 def _rl_body(*, dp_gpus: int = 1, sp_size: int = 1, max_seq_len: int = 64) -> dict:
@@ -52,42 +50,6 @@ def _rl_body(*, dp_gpus: int = 1, sp_size: int = 1, max_seq_len: int = 64) -> di
     }
 
 
-def _fake_config(**overrides) -> SimpleNamespace:
-    defaults = dict(
-        config=None,
-        connection=None,
-        job_id=None,
-        model="Qwen/Qwen3-8B",
-        context="standard",
-        hardware="h200",
-        lora=True,
-        job_config=None,
-        lr=None,
-        train_batch_size=None,
-        max_seq_len=None,
-        problems_per_batch=150,
-        group_size=2,
-        max_tokens=16,
-        temperature=1.0,
-        top_p=1.0,
-        max_steps=1,
-        eps_clip=0.2,
-        loss_agg_mode="token-mean",
-        entropy_coeff=0.0,
-        remove_constant_reward_groups=True,
-        debug_image_tag=None,
-        eval_every=0,
-        n_test=None,
-        eval_temperature=None,
-        eval_max_tokens=None,
-        weight_sync_format=None,
-        weight_sync_bucket_size=None,
-        renderer_name=None,
-    )
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
-
-
 def test_single_call_under_cap():
     calls: list[tuple[list, object]] = []
 
@@ -100,52 +62,101 @@ def test_single_call_under_cap():
             return {"results": [{"text": f"r{i}"} for i in range(len(calls[-1][0]))]}
 
     prompts = [_image_prompt(b"a"), _image_prompt(b"b")]
-    out = generate_in_chunks(_Client(), "job-1", prompts, {"max_tokens": 8}, max_media_items_per_request=2)
+    out = generate_results(_Client(), "job-1", prompts, {"max_tokens": 8}, max_media_items_per_request=2)
     assert len(calls) == 1
     assert [r["text"] for r in out] == ["r0", "r1"]
 
 
-def test_chunks_media_prompts_and_slices_per_prompt_params():
-    calls: list[tuple[int, object]] = []
+def test_submits_all_chunks_concurrently_before_polling_and_slices_per_prompt_params():
+    events: list[str] = []
+    submitted: dict[str, list[dict]] = {}
 
     class _Client:
         def generate(self, job_id, *, prompts, sampling_params):
-            calls.append((len(prompts), sampling_params))
-            return f"req-{len(calls)}"
+            req_id = f"req-{len(submitted)}"
+            events.append(f"generate:{req_id}:{len(prompts)}")
+            submitted[req_id] = list(sampling_params)
+            return req_id
 
         def poll_request(self, job_id, request_id):
-            _, params = calls[-1]
-            return {"results": [{"sample_id": p["sample_id"]} for p in params]}
+            events.append(f"poll:{request_id}")
+            return {"results": [{"sample_id": p["sample_id"]} for p in submitted[request_id]]}
 
     prompts = [_image_prompt(bytes([i])) for i in range(5)]
     params = [{"max_tokens": 8, "sample_id": f"s-{i}"} for i in range(5)]
-    out = generate_in_chunks(_Client(), "job-1", prompts, params, max_media_items_per_request=2)
-    assert [count for count, _ in calls] == [2, 2, 1]
+    out = generate_results(_Client(), "job-1", prompts, params, max_media_items_per_request=2)
+
+    assert events == [
+        "generate:req-0:2",
+        "generate:req-1:2",
+        "generate:req-2:1",
+        "poll:req-0",
+        "poll:req-1",
+        "poll:req-2",
+    ]
     assert [r["sample_id"] for r in out] == [f"s-{i}" for i in range(5)]
 
 
-def test_counts_dict_chunks_and_validates_inputs():
-    multi_media_dict = {"chunks": [{"type": "image"}, {"type": "image"}, {"type": "video"}]}
-    with pytest.raises(ValueError, match="prompts\\[0\\] has 3 media items"):
-        generate_in_chunks(SimpleNamespace(), "job-1", [multi_media_dict], {}, max_media_items_per_request=2)
-    with pytest.raises(ValueError, match="positive"):
-        generate_in_chunks(SimpleNamespace(), "job-1", [[1, 2]], {}, max_media_items_per_request=0)
-    with pytest.raises(ValueError, match="must match prompts"):
-        generate_in_chunks(SimpleNamespace(), "job-1", [[1, 2], [3, 4]], [{}])
-
-
-def test_runner_chunks_large_media_generate_batch(monkeypatch):
-    body = _rl_body(dp_gpus=1, sp_size=1)
-    generate_sizes: list[int] = []
-    img_prompt = MediaPrompt(model_input=_image_prompt(), kind="image", token_id=99)
+def test_splits_by_prompt_count_and_leaves_single_prompt_media_limit_to_server():
+    sizes: list[int] = []
 
     class _Client:
         def generate(self, job_id, *, prompts, sampling_params):
-            generate_sizes.append(len(prompts))
-            return f"req-{len(generate_sizes)}"
+            req_id = f"req-{len(sizes)}"
+            sizes.append(len(prompts))
+            return req_id
 
         def poll_request(self, job_id, request_id):
-            n = generate_sizes[-1]
+            idx = int(request_id.split("-")[1])
+            return {"results": [{"ok": True} for _ in range(sizes[idx])]}
+
+    # Split text prompts by max_prompts_per_request.
+    out = generate_results(_Client(), "job-1", [[1], [2], [3], [4], [5]], {"max_tokens": 4}, max_prompts_per_request=2)
+    assert sizes == [2, 2, 1]
+    assert len(out) == 5
+
+    # A single prompt with more media items than max_media_items_per_request goes in its own chunk
+    # so the server's per-prompt validation reports the exact limit.
+    sizes.clear()
+    out = generate_results(
+        _Client(),
+        "job-1",
+        [_image_prompt(b"a", b"b", b"c"), _image_prompt(b"d")],
+        {"max_tokens": 4},
+        max_media_items_per_request=2,
+    )
+    assert sizes == [1, 1]
+    assert len(out) == 2
+
+
+def test_validates_arguments():
+    with pytest.raises(ValueError, match="max_prompts_per_request"):
+        generate_results(SimpleNamespace(), "job-1", [[1, 2]], {}, max_prompts_per_request=0)
+    with pytest.raises(ValueError, match="max_media_items_per_request"):
+        generate_results(SimpleNamespace(), "job-1", [[1, 2]], {}, max_media_items_per_request=0)
+    with pytest.raises(ValueError, match="must match prompts"):
+        generate_results(SimpleNamespace(), "job-1", [[1, 2], [3, 4]], [{}])
+
+
+def test_runner_chunks_large_media_generate_batch_concurrently(monkeypatch):
+    pytest.importorskip("chz")
+    from recipes.rl_quickstart.math_grpo import train as math_train
+
+    body = _rl_body(dp_gpus=1, sp_size=1)
+    events: list[str] = []
+    chunk_sizes: dict[str, int] = {}
+    img_prompt = MediaPrompt(model_input=_image_prompt(b"img"), kind="image", token_id=99)
+
+    class _Client:
+        def generate(self, job_id, *, prompts, sampling_params):
+            req_id = f"req-{len(chunk_sizes)}"
+            chunk_sizes[req_id] = len(prompts)
+            events.append(f"generate:{len(prompts)}")
+            return req_id
+
+        def poll_request(self, job_id, request_id):
+            events.append(f"poll:{request_id}")
+            n = chunk_sizes[request_id]
             return {
                 "results": [
                     {
@@ -184,6 +195,7 @@ def test_runner_chunks_large_media_generate_batch(monkeypatch):
     monkeypatch.setattr(runner, "save_example_checkpoints", lambda *args, **kwargs: {})
     monkeypatch.setattr(runner, "log_saved_checkpoints", lambda **kwargs: None)
 
-    runner.train(_fake_config(), _Task())
+    config = math_train.Config(problems_per_batch=150, group_size=2, max_steps=1, eval_every=0)
+    runner.train(config, _Task())
 
-    assert generate_sizes == [256, 44]
+    assert events == ["generate:256", "generate:44", "poll:req-0", "poll:req-1"]
