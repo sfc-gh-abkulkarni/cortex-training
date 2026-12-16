@@ -52,9 +52,13 @@ decided in two stages:
 1. **Job creation (lowest to highest priority):**
    1. The model catalog training file (`training_config.optimizer.lr`).
    2. The recipe's shared `overrides.json` (and `overrides-full.json` for
-      full-parameter RL runs). Both are skipped when you pass `job_config=`.
+      full-parameter RL runs).
    3. Any task-specific `overrides.json` beside the entry point.
    4. The `lr=` command-line argument, which always wins over all files above.
+
+   When you pass `job_config=`, that file replaces layers 1–3 (the catalog
+   file, shared overrides, and any task-specific `overrides.json`), and `lr=`
+   still overrides it.
 2. **Runtime (`POST /{job_id}/step`):**
    - Passing `{"learning_rate": ...}` in a `/step` request overrides
      `training_config.optimizer.lr` (and any DeepSpeed LR scheduler configured on
