@@ -4097,11 +4097,24 @@ serves weights imported from a stage
 must meet the same rules as a job's `external_stage_path`. It is `EVALUATION`
 only.
 
+`inference` may also carry `vllm_config`, an object of engine options sent with
+the deployment, for example speculative decoding:
+
+```json
+"inference": {"max_seq_len": 8192,
+              "vllm_config": {"speculative_config": {"method": "ngram", "num_speculative_tokens": 4}}}
+```
+
+The client checks only the sizes it can compare with the spec. The service
+checks the other options, so a new engine option needs no client release.
+`speculative_config.model` may name a base model as a draft; a training
+checkpoint can't be a draft yet.
+
 Client-side checks (all others are left to the server):
 
 | Field | Rule |
 |---|---|
-| every object | no unknown keys; an error names both unknown and missing keys, so a typo such as `min_replica` is reported as such |
+| every object except `inference.vllm_config` | no unknown keys; an error names both unknown and missing keys, so a typo such as `min_replica` is reported as such |
 | `deployment.class` | `"EVALUATION"` or `"PRODUCTION"`; `PRODUCTION` needs a `registry_model` source: register a checkpoint first ([section 16](#16-registered-model-versions)) |
 | `deployment.name` | required for `PRODUCTION`, refused for `EVALUATION`; an unquoted identifier (a letter or `_`, then letters, digits, `_` or `$`), at most 255 characters |
 | `source.type` | `base_model`, `checkpoint`, `registry_model`, or `external`; every source field a non-empty string |
@@ -4111,6 +4124,10 @@ Client-side checks (all others are left to the server):
 | `deployment.gpu_type` | `H200`, `B200`, or `B300`, case-insensitive |
 | `gpus_per_replica` | 1, 2, 4, or 8 |
 | `min_replicas * gpus_per_replica` | at most 8, or a multiple of 8 |
+| `inference` | `max_seq_len` required; `vllm_config` optional, and an object |
+| `vllm_config.tensor_parallel_size`, `vllm_config.pipeline_parallel_size` | positive integers; their product (each 1 if unset) equals `gpus_per_replica` |
+| `vllm_config.max_model_len` | a positive integer equal to `max_seq_len` |
+| `vllm_config.extra_env` | refused: not supported for model deployments yet |
 
 Which models can be deployed, and the minimum GPUs per replica each needs, is
 decided by the server (`Unsupported model for a model deployment: <name>`), as
@@ -4129,7 +4146,9 @@ The spec becomes a `POST /deployments` body:
 }
 ```
 
-`tensor_parallel_size` is `gpus_per_replica`, and the server runs
+`vllm_config` is the spec's, with `max_model_len` set to `max_seq_len`. When
+the spec sets neither `tensor_parallel_size` nor `pipeline_parallel_size`,
+`tensor_parallel_size` is `gpus_per_replica`. Either way the server runs
 `min_replicas * gpus_per_replica` GPUs. The source is sent as the spec gives it,
 except that a checkpoint source becomes
 `{"type": "checkpoint", "model": <the source job's model>, "checkpoint": {"job_id", "checkpoint_id"}}`
