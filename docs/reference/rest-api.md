@@ -1199,7 +1199,10 @@ In the default `"strict"` mode these keys are absent.
 {"learning_rate": 0.00002}
 ```
 
-The field is optional. `step(job_id)` sends `{}`.
+The field is optional. `step(job_id)` sends `{}`. When `learning_rate` is
+provided, it overrides `training_config.optimizer.lr` and any configured
+DeepSpeed learning-rate schedule for that step; omitting it leaves the job's
+configured optimizer or scheduler learning rate in effect.
 
 Immediate response:
 
@@ -1615,9 +1618,13 @@ Typical polled result:
 }
 ```
 
-The backend can add fields such as log probabilities or action masks. For a
-request submitted by the same `CortexTrainingClient` instance, `poll_request()`
-converts tensor values under `results` back to Python lists.
+The backend can add fields such as log probabilities or action masks. When
+`sampling_params` includes `"logprobs": 0` (or a positive `k`) together with
+`"return_sampled_logprobs_only": true`, each entry in `results` includes
+`"logprobs"` as a compact `list[float]` aligned 1:1 with `token_ids` instead of
+per-position top-k token dictionaries. For a request submitted by the same
+`CortexTrainingClient` instance, `poll_request()` converts tensor values under
+`results` back to Python lists.
 
 The CLI prints the `text` field from each result by default. Use
 [`ct generate --raw`](cli.md#run-a-generate-smoke-test) to include the full
@@ -3196,6 +3203,27 @@ comes from that metric. A trainer log probability that is not finite is replaced
 by `0` before the loss, and its token still counts. A sampler log probability
 that is not finite at a trained token makes the request fail, so no k3 sum is
 returned.
+
+#### Trainer-vs-sampler log-probability agreement metrics
+
+When `/forward-backward` includes `context["old_log_probs_shifted"]` (sampler
+log-probabilities aligned with `loss_mask`), the service automatically computes
+real importance ratios, clipping, and `approx_kl` against the sampler policy,
+and emits agreement metrics across all trainable tokens in `result["metrics"]`:
+
+- `trainable_logprob_count_all` — number of active (`loss_mask > 0`) tokens compared.
+- `trainable_logprob_abs_delta_mean_all` and `trainable_logprob_abs_delta_max_all` —
+  mean and max `|log_p_trainer - log_p_sampler|`.
+- `trainable_logprob_signed_delta_mean_all` and `trainable_logprob_frac_positive_all` —
+  mean signed delta and fraction of tokens where `log_p_trainer > log_p_sampler`.
+- `trainable_logprob_lowvar_all/mean`, `trainable_logprob_lowvar_all/min`, and
+  `trainable_logprob_lowvar_all/max` — low-variance Schulman k3 KL estimator
+  `exp(d) - 1 - d` (clamped `d` in `[-20, 20]`).
+
+When `old_log_probs_shifted` is omitted, GRPO defaults `old_log_probs` to the
+detached trainer log-probabilities (`π_old = π_new`), so `approx_kl` and
+`clip_ratio` report `0`, `importance_weight` reports `1`, and the
+`trainable_logprob_*` metrics are not emitted.
 
 With `ratio_mask_rebalance` set to `true`, once the masks have decided which
 tokens to drop, the kept tokens of positive advantage are scaled by `P0/Pk` and
