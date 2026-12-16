@@ -76,9 +76,12 @@ class Config(Protocol):
     remove_constant_reward_groups: bool
     debug_image_tag: str | None
     eval_every: int
+    save_every: int
     n_test: int | None
     eval_temperature: float | None
     eval_max_tokens: int | None
+    poll_timeout: float | None
+    idle_timeout_seconds: int | None
     weight_sync_format: str | None
     weight_sync_bucket_size: int | None
     renderer_name: str | None
@@ -133,6 +136,7 @@ def job_body(config: Config) -> dict:
         train_batch_size=config.train_batch_size,
         max_seq_len=config.max_seq_len,
         rollout_batch_size=config.problems_per_batch * config.group_size,
+        idle_timeout_seconds=getattr(config, "idle_timeout_seconds", None),
         debug_image_tag=config.debug_image_tag,
     )
 
@@ -227,6 +231,10 @@ def pad_to_data_parallel(datums, media, sample_ids, spare, dp_size: int) -> int:
 
 def should_eval(step: int, total_steps: int, eval_every: int) -> bool:
     return eval_every > 0 and (step % eval_every == 0 or step == total_steps - 1)
+
+
+def should_save(step: int, total_steps: int, save_every: int) -> bool:
+    return save_every > 0 and (step + 1) % save_every == 0 and step + 1 < total_steps
 
 
 def train(config: Config, task: Task) -> None:
@@ -337,7 +345,12 @@ def train(config: Config, task: Task) -> None:
             task.evaluation_name,
         )
 
-    client = make_client(config.config, config.connection)
+    save_every = int(getattr(config, "save_every", 0))
+    poll_timeout = getattr(config, "poll_timeout", None)
+    client_overrides: dict[str, Any] = {}
+    if poll_timeout is not None:
+        client_overrides["poll_timeout"] = poll_timeout
+    client = make_client(config.config, config.connection, **client_overrides)
 
     with running_job(client, body, job_id=config.job_id) as job_id:
         if config.job_id is not None:
@@ -536,6 +549,18 @@ def train(config: Config, task: Task) -> None:
                         job_id,
                         unused_sample_ids,
                     )
+
+            if should_save(batch_idx, total_steps, save_every):
+                save_start = time.time()
+                periodic = save_example_checkpoints(client, job_id)
+                metrics["time/save"] = time.time() - save_start
+                weights_info = periodic.get("weights-only") or {}
+                logger.info(
+                    "Saved periodic checkpoint at step %d: job_id=%s checkpoint_id=%s",
+                    batch_idx + 1,
+                    job_id,
+                    weights_info.get("checkpoint_id"),
+                )
 
             metrics.update(
                 {

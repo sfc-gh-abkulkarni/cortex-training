@@ -1687,6 +1687,7 @@ def build_job(
     train_batch_size: int | None = None,
     max_seq_len: int | None = None,
     rollout_batch_size: int | None = None,
+    idle_timeout_seconds: int | None = None,
     debug_image_tag: str | None = None,
     source_checkpoint: Mapping[str, str] | None = None,
     catalog_dir: str | os.PathLike | None = None,
@@ -1787,6 +1788,12 @@ def build_job(
             raise ValueError("a source checkpoint starts an inference job")
         sampling = next(sub for sub in body["sub_job_configs"] if sub.get("job_type") == "sampling")
         sampling["source_checkpoint_info"] = dict(source_checkpoint)
+    if idle_timeout_seconds is not None:
+        if isinstance(idle_timeout_seconds, bool) or not isinstance(idle_timeout_seconds, int):
+            raise ValueError("idle_timeout_seconds must be an integer")
+        if idle_timeout_seconds != 0 and not (300 <= idle_timeout_seconds <= 604_800):
+            raise ValueError("idle_timeout_seconds must be 0 or between 300 and 604800")
+        body["idle_timeout_seconds"] = idle_timeout_seconds
     if debug_image_tag:
         body["debug"] = {"job": {"image_tag": debug_image_tag}}
         logger.info("Using debug image_tag=%s", debug_image_tag)
