@@ -42,6 +42,7 @@ python -m recipes.rl_quickstart.math_grpo.train \
 | `max_tokens=`, `temperature=` | 4096, 1.0 | Rollout sampling |
 | `max_steps=` | 10 | Training steps |
 | `eval_every=`, `n_test=` | 10, all | MATH-500 eval cadence (`0` skips it) and size |
+| `use_sampler_logprobs=` | false | Request compact sampler log-probs (`logprobs=0`, `return_sampled_logprobs_only=true`) and send `context["old_log_probs_shifted"]` so GRPO computes real `approx_kl`/`clip_ratio`/`importance_weight` and the server logs `trainable_logprob_*` trainer-vs-sampler agreement metrics |
 | `weight_sync_format=` | server default | `vllm` or `hf` for full-parameter weight sync. LoRA jobs always sync `lora` |
 | `weight_sync_bucket_size=` | server default | Weight-sync transfer bucket in bytes. Set it above the largest single tensor |
 | `renderer_name=` | tinker-cookbook's top recommendation | Chat renderer for prompts and the printed evaluate command. Set it for models tinker-cookbook lists no renderer for |
@@ -141,8 +142,13 @@ Model-specific job fields are documented in the reference docs:
 
 ## Evaluation and logs
 
-Training logs reward, correctness, format, rollout counts and loss. MATH-500
-accuracy is logged as `test/env/all/correct`. After the final save, the example
+Training logs reward, correctness, format, rollout counts and loss. By default
+(`use_sampler_logprobs=false`), `/forward-backward` omits `old_log_probs_shifted`,
+so GRPO uses detached trainer log-probabilities (`approx_kl=0`, `clip_ratio=0`,
+`importance_weight=1`). Pass `use_sampler_logprobs=true` to compare trainer and
+sampler log-probabilities and log `trainable_logprob_*` agreement metrics (see
+[REST API section 10.3](../../docs/reference/rest-api.md#103-arctictraining-extensions)).
+MATH-500 accuracy is logged as `test/env/all/correct`. After the final save, the example
 prints a matching `recipes.inference.evaluate` command that uses the same
 prompt, grader and decoding:
 

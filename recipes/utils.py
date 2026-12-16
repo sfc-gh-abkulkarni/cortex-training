@@ -501,11 +501,17 @@ class TrainSequence:
     advantage: float | None = None
     # The row's media items, for a supervised row whose placeholder tokens are already in input_ids.
     media: RowMedia | None = None
+    # Sampler log-probabilities aligned with ``loss_mask``, sent as ``context["old_log_probs_shifted"]``.
+    logprobs: list[float] | None = None
 
     def __post_init__(self) -> None:
         if len(self.loss_mask) != len(self.input_ids):
             raise ValueError(
                 f"loss_mask ({len(self.loss_mask)}) and input_ids ({len(self.input_ids)}) must have the same length"
+            )
+        if self.logprobs is not None and len(self.logprobs) != len(self.input_ids):
+            raise ValueError(
+                f"logprobs ({len(self.logprobs)}) and input_ids ({len(self.input_ids)}) must have the same length"
             )
 
 
@@ -550,10 +556,46 @@ def sequence_from_conversation(
     return TrainSequence(input_ids=token_ids, loss_mask=next_token_loss_mask(token_weights))
 
 
+def sampled_logprobs_from_result(
+    result: Mapping[str, Any],
+    sampled_tokens: Sequence[int],
+) -> list[float] | None:
+    """Extract one sampler log-probability per token in ``sampled_tokens``, or ``None`` if absent.
+
+    Accepts both the compact ``list[float]`` returned with ``return_sampled_logprobs_only=True``
+    and the per-position ``{token_id: {"logprob": float}}`` dicts returned by vLLM ``logprobs``.
+    """
+    raw = result.get("logprobs")
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError(f"generate result logprobs must be a sequence, got {type(raw).__name__}")
+    if len(raw) != len(sampled_tokens):
+        raise ValueError(
+            f"generate result returned {len(raw)} logprobs for {len(sampled_tokens)} sampled tokens"
+        )
+    out: list[float] = []
+    for index, (token, entry) in enumerate(zip(sampled_tokens, raw)):
+        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            out.append(float(entry))
+            continue
+        if isinstance(entry, Mapping):
+            picked = entry.get(token)
+            if picked is None:
+                picked = entry.get(str(token))
+            if isinstance(picked, Mapping) and "logprob" in picked:
+                out.append(float(picked["logprob"]))
+                continue
+        raise ValueError(f"generate result logprobs[{index}] has no logprob for token {token}")
+    return out
+
+
 def sequence_from_rollout(
     prompt_tokens: Sequence[int],
     sampled_tokens: Sequence[int],
     advantage: float = 0.0,
+    *,
+    sampled_logprobs: Sequence[float] | None = None,
 ) -> TrainSequence:
     if len(prompt_tokens) == 0:
         raise ValueError("prompt_tokens must be non-empty")
@@ -562,7 +604,14 @@ def sequence_from_rollout(
 
     tokens = [int(token) for token in prompt_tokens] + [int(token) for token in sampled_tokens]
     loss_mask = [0.0] * (len(prompt_tokens) - 1) + [1.0] * len(sampled_tokens) + [0.0]
-    return TrainSequence(input_ids=tokens, loss_mask=loss_mask, advantage=advantage)
+    logprobs: list[float] | None = None
+    if sampled_logprobs is not None:
+        if len(sampled_logprobs) != len(sampled_tokens):
+            raise ValueError(
+                f"sampled_logprobs ({len(sampled_logprobs)}) must match sampled_tokens ({len(sampled_tokens)})"
+            )
+        logprobs = [0.0] * (len(prompt_tokens) - 1) + [float(lp) for lp in sampled_logprobs] + [0.0]
+    return TrainSequence(input_ids=tokens, loss_mask=loss_mask, advantage=advantage, logprobs=logprobs)
 
 
 def collate(
@@ -578,6 +627,9 @@ def collate(
     with_advantages = sequences[0].advantage is not None
     if any((sequence.advantage is not None) != with_advantages for sequence in sequences):
         raise ValueError("collate cannot mix sequences with and without an advantage")
+    with_logprobs = sequences[0].logprobs is not None
+    if any((sequence.logprobs is not None) != with_logprobs for sequence in sequences):
+        raise ValueError("collate cannot mix sequences with and without logprobs")
 
     longest = max(len(sequence.input_ids) for sequence in sequences)
     if longest > max_seq_len:
@@ -593,6 +645,7 @@ def collate(
     attention_mask: list[list[int]] = []
     advantages: list[list[float]] = []
     loss_mask: list[list[float]] = []
+    old_log_probs: list[list[float]] = []
 
     for sequence in sequences:
         padding = width - len(sequence.input_ids)
@@ -602,6 +655,9 @@ def collate(
         loss_mask.append(mask)
         if with_advantages:
             advantages.append([sequence.advantage if weight > 0.0 else 0.0 for weight in mask])
+        if with_logprobs:
+            assert sequence.logprobs is not None
+            old_log_probs.append([float(lp) for lp in sequence.logprobs] + [0.0] * padding)
 
     kwargs: dict[str, Any] = dict(
         input_ids=torch.tensor(input_ids, dtype=torch.long),
@@ -621,6 +677,8 @@ def collate(
     )
     if with_advantages:
         context["advantages"] = torch.tensor(advantages, dtype=torch.float32)
+    if with_logprobs:
+        context["old_log_probs_shifted"] = torch.tensor(old_log_probs, dtype=torch.float32)
 
     return kwargs, context
 
