@@ -136,7 +136,7 @@ def job_body(config: Config) -> dict:
         train_batch_size=config.train_batch_size,
         max_seq_len=config.max_seq_len,
         rollout_batch_size=config.problems_per_batch * config.group_size,
-        idle_timeout_seconds=getattr(config, "idle_timeout_seconds", None),
+        idle_timeout_seconds=config.idle_timeout_seconds,
         debug_image_tag=config.debug_image_tag,
     )
 
@@ -239,6 +239,23 @@ def should_save(step: int, total_steps: int, save_every: int) -> bool:
 
 def train(config: Config, task: Task) -> None:
     body = job_body(config)
+    if config.job_id is not None and config.idle_timeout_seconds is not None:
+        logger.warning(
+            "Ignoring idle_timeout_seconds=%s when attaching to existing job %s",
+            config.idle_timeout_seconds,
+            config.job_id,
+        )
+    if (
+        config.job_config is not None
+        and config.job_id is None
+        and config.idle_timeout_seconds is None
+        and "idle_timeout_seconds" in body
+    ):
+        logger.info(
+            "Loaded job_config %s sets idle_timeout_seconds=%s",
+            config.job_config,
+            body["idle_timeout_seconds"],
+        )
     # Record the body this run generated, before submitting it. A job_config run
     # uses its file as is, and an attach submits nothing, so neither writes.
     if config.job_config is None and config.job_id is None:
@@ -345,11 +362,9 @@ def train(config: Config, task: Task) -> None:
             task.evaluation_name,
         )
 
-    save_every = int(getattr(config, "save_every", 0))
-    poll_timeout = getattr(config, "poll_timeout", None)
     client_overrides: dict[str, Any] = {}
-    if poll_timeout is not None:
-        client_overrides["poll_timeout"] = poll_timeout
+    if config.poll_timeout is not None:
+        client_overrides["poll_timeout"] = config.poll_timeout
     client = make_client(config.config, config.connection, **client_overrides)
 
     with running_job(client, body, job_id=config.job_id) as job_id:
@@ -550,7 +565,7 @@ def train(config: Config, task: Task) -> None:
                         unused_sample_ids,
                     )
 
-            if should_save(batch_idx, total_steps, save_every):
+            if should_save(batch_idx, total_steps, config.save_every):
                 save_start = time.time()
                 periodic = save_example_checkpoints(client, job_id)
                 metrics["time/save"] = time.time() - save_start

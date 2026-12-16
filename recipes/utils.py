@@ -62,6 +62,7 @@ import torch
 
 from cortex_training import CortexTrainingClient
 from cortex_training import wire
+from cortex_training.client.core import _validate_idle_timeout_seconds
 from cortex_training._job_config import CATALOG_CONTEXTS as CATALOG_CONTEXTS
 from cortex_training._job_config import CATALOG_DIR as CATALOG_DIR
 from cortex_training._job_config import CATALOG_HARDWARE as CATALOG_HARDWARE
@@ -1789,11 +1790,7 @@ def build_job(
         sampling = next(sub for sub in body["sub_job_configs"] if sub.get("job_type") == "sampling")
         sampling["source_checkpoint_info"] = dict(source_checkpoint)
     if idle_timeout_seconds is not None:
-        if isinstance(idle_timeout_seconds, bool) or not isinstance(idle_timeout_seconds, int):
-            raise ValueError("idle_timeout_seconds must be an integer")
-        if idle_timeout_seconds != 0 and not (300 <= idle_timeout_seconds <= 604_800):
-            raise ValueError("idle_timeout_seconds must be 0 or between 300 and 604800")
-        body["idle_timeout_seconds"] = idle_timeout_seconds
+        body["idle_timeout_seconds"] = _validate_idle_timeout_seconds(idle_timeout_seconds)
     if debug_image_tag:
         body["debug"] = {"job": {"image_tag": debug_image_tag}}
         logger.info("Using debug image_tag=%s", debug_image_tag)

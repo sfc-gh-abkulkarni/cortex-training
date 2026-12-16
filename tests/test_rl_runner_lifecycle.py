@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -38,43 +39,34 @@ def _rl_body(*, dp_gpus: int = 2, sp_size: int = 1, max_seq_len: int = 64) -> di
     }
 
 
-def _fake_config(**overrides) -> SimpleNamespace:
-    defaults = dict(
-        config=None,
-        connection=None,
-        job_id=None,
-        model="Qwen/Qwen3-8B",
-        context="standard",
-        hardware="h200",
-        lora=True,
-        job_config=None,
-        lr=None,
-        train_batch_size=None,
-        max_seq_len=None,
-        problems_per_batch=1,
-        group_size=2,
-        max_tokens=16,
-        temperature=1.0,
-        top_p=1.0,
-        max_steps=4,
-        eps_clip=0.2,
-        loss_agg_mode="token-mean",
-        entropy_coeff=0.0,
-        remove_constant_reward_groups=True,
-        debug_image_tag=None,
-        eval_every=0,
-        save_every=0,
-        n_test=None,
-        eval_temperature=None,
-        eval_max_tokens=None,
-        poll_timeout=None,
-        idle_timeout_seconds=None,
-        weight_sync_format=None,
-        weight_sync_bucket_size=None,
-        renderer_name=None,
+def _patch_runner(monkeypatch, body: dict, *, client, logged_metrics, save_calls, client_calls):
+    renderer = SimpleNamespace(get_stop_sequences=lambda: ["<|im_end|>"])
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=0)
+    ml_logger = SimpleNamespace(
+        log_metrics=lambda metrics, step: logged_metrics.append((step, dict(metrics))),
+        close=lambda: None,
     )
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
+
+    def _fake_make_client(config, connection, **overrides):
+        client_calls.append(dict(overrides))
+        return client
+
+    monkeypatch.setattr(runner, "job_body", lambda config: body)
+    monkeypatch.setattr(runner, "write_job_record", lambda config, body: None)
+    monkeypatch.setattr(runner, "build_renderer", lambda model, renderer_name=None: (tokenizer, renderer, "fake"))
+    monkeypatch.setattr(runner, "make_client", _fake_make_client)
+    monkeypatch.setattr(runner, "running_job", lambda client, body, job_id=None: nullcontext(job_id or "job-1"))
+    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: ml_logger)
+    monkeypatch.setattr(runner, "forward_backward_step", lambda *args, **kwargs: ({"avg_loss": 0.1}, {}))
+    monkeypatch.setattr(runner, "sync_weights", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        runner,
+        "save_example_checkpoints",
+        lambda client, job_id: (
+            save_calls.append(job_id) or {"weights-only": {"checkpoint_id": f"cp_{len(save_calls)}"}}
+        ),
+    )
+    monkeypatch.setattr(runner, "log_saved_checkpoints", lambda **kwargs: None)
 
 
 def test_build_job_idle_timeout_seconds():
@@ -120,6 +112,9 @@ def test_should_save():
 
 
 def test_runner_periodic_save_and_poll_timeout(monkeypatch):
+    pytest.importorskip("chz")
+    from recipes.rl_quickstart.math_grpo import train as math_train
+
     body = _rl_body(dp_gpus=2, sp_size=1)
     logged_metrics: list[tuple[int, dict]] = []
     client_calls: list[dict] = []
@@ -149,35 +144,23 @@ def test_runner_periodic_save_and_poll_timeout(monkeypatch):
         def score_response(self, response, answer, *, result, max_tokens):
             return (1.0 if response == answer else 0.0), {}
 
-    def _fake_make_client(config, connection, **overrides):
-        client_calls.append(dict(overrides))
-        return _Client()
-
-    renderer = SimpleNamespace(get_stop_sequences=lambda: ["<|im_end|>"])
-    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=0)
-    ml_logger = SimpleNamespace(
-        log_metrics=lambda metrics, step: logged_metrics.append((step, dict(metrics))),
-        close=lambda: None,
+    _patch_runner(
+        monkeypatch,
+        body,
+        client=_Client(),
+        logged_metrics=logged_metrics,
+        save_calls=save_calls,
+        client_calls=client_calls,
     )
 
-    monkeypatch.setattr(runner, "job_body", lambda config: body)
-    monkeypatch.setattr(runner, "write_job_record", lambda config, body: None)
-    monkeypatch.setattr(runner, "build_renderer", lambda model, renderer_name=None: (tokenizer, renderer, "fake"))
-    monkeypatch.setattr(runner, "make_client", _fake_make_client)
-    monkeypatch.setattr(runner, "running_job", lambda client, body, job_id=None: nullcontext("job-1"))
-    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: ml_logger)
-    monkeypatch.setattr(runner, "forward_backward_step", lambda *args, **kwargs: ({"avg_loss": 0.1}, {}))
-    monkeypatch.setattr(runner, "sync_weights", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        runner,
-        "save_example_checkpoints",
-        lambda client, job_id: (
-            save_calls.append(job_id) or {"weights-only": {"checkpoint_id": f"cp_{len(save_calls)}"}}
-        ),
+    config = math_train.Config(
+        problems_per_batch=1,
+        group_size=2,
+        max_steps=4,
+        eval_every=0,
+        save_every=2,
+        poll_timeout=7200.0,
     )
-    monkeypatch.setattr(runner, "log_saved_checkpoints", lambda **kwargs: None)
-
-    config = _fake_config(max_steps=4, save_every=2, poll_timeout=7200.0)
     runner.train(config, _Task())
 
     assert client_calls == [{"poll_timeout": 7200.0}]
@@ -185,3 +168,46 @@ def test_runner_periodic_save_and_poll_timeout(monkeypatch):
     assert "time/save" in logged_metrics[1][1]
     assert "time/save" not in logged_metrics[0][1]
     assert "time/save" not in logged_metrics[3][1]
+
+
+def test_runner_logs_idle_timeout_on_attach_and_replayed_job_config(monkeypatch, caplog):
+    pytest.importorskip("chz")
+    from recipes.rl_quickstart.math_grpo import train as math_train
+
+    class _EmptyTask:
+        name = evaluation_name = "empty"
+
+        def load(self, *, seed):
+            return SimpleNamespace(train=[], test=None)
+
+    _patch_runner(
+        monkeypatch,
+        _rl_body(),
+        client=SimpleNamespace(),
+        logged_metrics=[],
+        save_calls=[],
+        client_calls=[],
+    )
+    with caplog.at_level(logging.WARNING, logger=runner.__name__):
+        runner.train(
+            math_train.Config(job_id="job-existing", idle_timeout_seconds=0, max_steps=0, eval_every=0),
+            _EmptyTask(),
+        )
+    assert any("Ignoring idle_timeout_seconds=0 when attaching" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    body_with_idle = {**_rl_body(), "idle_timeout_seconds": 0}
+    _patch_runner(
+        monkeypatch,
+        body_with_idle,
+        client=SimpleNamespace(),
+        logged_metrics=[],
+        save_calls=[],
+        client_calls=[],
+    )
+    with caplog.at_level(logging.INFO, logger=runner.__name__):
+        runner.train(
+            math_train.Config(job_config="saved.json", max_steps=0, eval_every=0),
+            _EmptyTask(),
+        )
+    assert any("Loaded job_config saved.json sets idle_timeout_seconds=0" in rec.message for rec in caplog.records)
