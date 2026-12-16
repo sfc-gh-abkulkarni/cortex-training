@@ -908,6 +908,91 @@ def forward_backward_step(
     return fwd_bwd_result, step_result
 
 
+DEFAULT_MAX_MEDIA_ITEMS_PER_GENERATE = 256
+
+
+def _prompt_media_item_count(prompt: Any) -> int:
+    chunks = getattr(prompt, "chunks", None)
+    if chunks is None and isinstance(prompt, Mapping):
+        chunks = prompt.get("chunks")
+    if not isinstance(chunks, Sequence) or isinstance(chunks, (str, bytes)):
+        return 0
+    count = 0
+    for chunk in chunks:
+        if isinstance(chunk, (ImageChunk, VideoChunk)):
+            count += 1
+        elif isinstance(chunk, Mapping) and chunk.get("type") in MEDIA_BATCH_KEYS:
+            count += 1
+    return count
+
+
+def generate_in_chunks(
+    client: CortexTrainingClient,
+    job_id: str,
+    prompts: Sequence[Any],
+    sampling_params: dict | Sequence[dict],
+    *,
+    max_media_items_per_request: int = DEFAULT_MAX_MEDIA_ITEMS_PER_GENERATE,
+) -> list[dict]:
+    """Run ``client.generate`` and poll, splitting when media items exceed the per-request cap.
+
+    When total media items across ``prompts`` stay at or below ``max_media_items_per_request``
+    (including all text-only batches), this issues a single ``client.generate`` call.
+    Otherwise prompts (and per-prompt ``sampling_params`` when a sequence) are partitioned
+    greedily in order so each request stays within the cap.
+    """
+    if max_media_items_per_request <= 0:
+        raise ValueError(f"max_media_items_per_request must be positive, got {max_media_items_per_request}")
+    prompt_list = list(prompts)
+    if not prompt_list:
+        return []
+    per_prompt_params = isinstance(sampling_params, Sequence) and not isinstance(sampling_params, (str, bytes))
+    if per_prompt_params and len(sampling_params) != len(prompt_list):
+        raise ValueError(
+            f"sampling_params ({len(sampling_params)}) must match prompts ({len(prompt_list)})"
+        )
+
+    counts = [_prompt_media_item_count(prompt) for prompt in prompt_list]
+    for index, count in enumerate(counts):
+        if count > max_media_items_per_request:
+            raise ValueError(
+                f"prompts[{index}] has {count} media items, which exceeds "
+                f"max_media_items_per_request={max_media_items_per_request}"
+            )
+
+    if sum(counts) <= max_media_items_per_request:
+        request_id = client.generate(job_id, prompts=prompt_list, sampling_params=sampling_params)
+        results = client.poll_request(job_id, request_id)["results"]
+        if len(results) != len(prompt_list):
+            raise RuntimeError(f"asked for {len(prompt_list)} completions, got {len(results)}")
+        return list(results)
+
+    slices: list[tuple[int, int]] = []
+    start = 0
+    chunk_media = 0
+    for index, count in enumerate(counts):
+        if index > start and chunk_media + count > max_media_items_per_request:
+            slices.append((start, index))
+            start = index
+            chunk_media = count
+        else:
+            chunk_media += count
+    slices.append((start, len(prompt_list)))
+
+    all_results: list[dict] = []
+    for start, end in slices:
+        chunk_prompts = prompt_list[start:end]
+        chunk_params: Any = list(sampling_params[start:end]) if per_prompt_params else sampling_params
+        request_id = client.generate(job_id, prompts=chunk_prompts, sampling_params=chunk_params)
+        chunk_results = client.poll_request(job_id, request_id)["results"]
+        if len(chunk_results) != len(chunk_prompts):
+            raise RuntimeError(
+                f"asked for {len(chunk_prompts)} completions in chunk [{start}:{end}], got {len(chunk_results)}"
+            )
+        all_results.extend(chunk_results)
+    return all_results
+
+
 def sync_weights(
     client: CortexTrainingClient,
     job_id: str,
