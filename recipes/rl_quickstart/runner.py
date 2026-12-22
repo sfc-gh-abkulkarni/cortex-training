@@ -340,10 +340,12 @@ def train(config: Config, task: Task) -> None:
 
     client = make_client(config.config, config.connection)
 
-    with running_job(client, body, job_id=config.job_id) as job_id:
+    with (
+        running_job(client, body, job_id=config.job_id) as job_id,
+        setup_logging(config, client=client, job_id=job_id) as ml_logger,
+    ):
         if config.job_id is not None:
             logger.info("Attached to job %s, so this run writes no job record", job_id)
-        ml_logger = setup_logging(config, client=client, job_id=job_id)
         sampling_job_id: str | None = None
         if router_replay:
             logger.info("Bootstrapping router replay for job %s", job_id)
@@ -580,5 +582,4 @@ def train(config: Config, task: Task) -> None:
             renderer_name=config.renderer_name,
         )
 
-    ml_logger.close()
     logger.info("Training completed")
