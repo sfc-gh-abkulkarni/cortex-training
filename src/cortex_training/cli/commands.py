@@ -395,8 +395,12 @@ at most 8 or a multiple of 8. "inference" may also carry "vllm_config" (engine
 options). If it sets tensor_parallel_size or pipeline_parallel_size, their
 product (the other 1 if unset) must equal gpus_per_replica; if it sets neither,
 tensor_parallel_size is gpus_per_replica. A max_model_len must equal
-max_seq_len, and extra_env is not supported. Use --dry-run to check a spec
-without creating anything.
+max_seq_len. An extra_env (engine environment variables) must be an object of
+string values; names must be non-empty and can't contain = or NUL, and values
+can't contain NUL. Don't put secrets in extra_env: describe shows it as stored.
+Full rules:
+https://github.com/snowflakedb/cortex-training/blob/main/docs/reference/rest-api.md#142-deployment-spec
+Use --dry-run to check a spec without creating anything.
 """
 
 
@@ -1068,7 +1072,8 @@ def build_parser(
         help="Show one model deployment's status, endpoint, and configuration.",
         description=(
             "Show one model deployment: status, base URL, database and schema, "
-            "creator, owner role, and its configuration grouped under spec."
+            "creator, owner role, and its configuration grouped under spec, including "
+            "the stored engine options (vllm_config)."
         ),
     )
     _add_model_deployment_common_args(deployment_describe)

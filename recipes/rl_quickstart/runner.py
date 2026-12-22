@@ -79,10 +79,13 @@ class Config(Protocol):
     remove_constant_reward_groups: bool
     debug_image_tag: str | None
     eval_every: int
+    save_every: int
     n_test: int | None
     eval_temperature: float | None
     eval_max_tokens: int | None
     use_sampler_logprobs: bool
+    poll_timeout: float | None
+    idle_timeout_seconds: int | None
     weight_sync_format: str | None
     weight_sync_bucket_size: int | None
     renderer_name: str | None
@@ -137,6 +140,7 @@ def job_body(config: Config) -> dict:
         train_batch_size=config.train_batch_size,
         max_seq_len=config.max_seq_len,
         rollout_batch_size=config.problems_per_batch * config.group_size,
+        idle_timeout_seconds=config.idle_timeout_seconds,
         debug_image_tag=config.debug_image_tag,
     )
 
@@ -233,8 +237,29 @@ def should_eval(step: int, total_steps: int, eval_every: int) -> bool:
     return eval_every > 0 and (step % eval_every == 0 or step == total_steps - 1)
 
 
+def should_save(step: int, total_steps: int, save_every: int) -> bool:
+    return save_every > 0 and (step + 1) % save_every == 0 and step + 1 < total_steps
+
+
 def train(config: Config, task: Task) -> None:
     body = job_body(config)
+    if config.job_id is not None and config.idle_timeout_seconds is not None:
+        logger.warning(
+            "Ignoring idle_timeout_seconds=%s when attaching to existing job %s",
+            config.idle_timeout_seconds,
+            config.job_id,
+        )
+    if (
+        config.job_config is not None
+        and config.job_id is None
+        and config.idle_timeout_seconds is None
+        and "idle_timeout_seconds" in body
+    ):
+        logger.info(
+            "Loaded job_config %s sets idle_timeout_seconds=%s",
+            config.job_config,
+            body["idle_timeout_seconds"],
+        )
     # Record the body this run generated, before submitting it. A job_config run
     # uses its file as is, and an attach submits nothing, so neither writes.
     if config.job_config is None and config.job_id is None:
@@ -273,7 +298,8 @@ def train(config: Config, task: Task) -> None:
     seed = 42 if seed is None else int(seed)
 
     tokenizer, renderer, renderer_name = build_renderer(model_name, config.renderer_name)
-    pad_token_id = tokenizer.pad_token_id or tokenizer.eos_token_id
+    # tinker-cookbook's tml-renderers tokenizers (Inkling, Qwen4) have no pad_token_id.
+    pad_token_id = getattr(tokenizer, "pad_token_id", None) or tokenizer.eos_token_id
     logger.info("Using renderer: %s", renderer_name)
 
     logger.info("Loading %s dataset...", task.name)
@@ -344,12 +370,17 @@ def train(config: Config, task: Task) -> None:
             task.evaluation_name,
         )
 
-    client = make_client(config.config, config.connection)
+    client_overrides: dict[str, Any] = {}
+    if config.poll_timeout is not None:
+        client_overrides["poll_timeout"] = config.poll_timeout
+    client = make_client(config.config, config.connection, **client_overrides)
 
-    with running_job(client, body, job_id=config.job_id) as job_id:
+    with (
+        running_job(client, body, job_id=config.job_id) as job_id,
+        setup_logging(config, client=client, job_id=job_id) as ml_logger,
+    ):
         if config.job_id is not None:
             logger.info("Attached to job %s, so this run writes no job record", job_id)
-        ml_logger = setup_logging(config, client=client, job_id=job_id)
         sampling_job_id: str | None = None
         if router_replay:
             logger.info("Bootstrapping router replay for job %s", job_id)
@@ -562,6 +593,18 @@ def train(config: Config, task: Task) -> None:
                         unused_sample_ids,
                     )
 
+            if should_save(batch_idx, total_steps, config.save_every):
+                save_start = time.time()
+                periodic = save_example_checkpoints(client, job_id)
+                metrics["time/save"] = time.time() - save_start
+                weights_info = periodic.get("weights-only") or {}
+                logger.info(
+                    "Saved periodic checkpoint at step %d: job_id=%s checkpoint_id=%s",
+                    batch_idx + 1,
+                    job_id,
+                    weights_info.get("checkpoint_id"),
+                )
+
             metrics.update(
                 {
                     "reward/mean": sum(rewards_P) / len(rewards_P),
@@ -604,5 +647,4 @@ def train(config: Config, task: Task) -> None:
             renderer_name=config.renderer_name,
         )
 
-    ml_logger.close()
     logger.info("Training completed")

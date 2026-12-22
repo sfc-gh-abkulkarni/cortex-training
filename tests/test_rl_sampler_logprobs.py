@@ -91,6 +91,7 @@ def test_runner_wires_sampler_logprobs_and_zeros_padding_rows(monkeypatch):
     logged_metrics: list[tuple[int, dict]] = []
     generate_calls: list[dict] = []
     step_calls: list[dict] = []
+    client_options: list[dict] = []
 
     class _Client:
         def generate(self, job_id, *, prompts, sampling_params):
@@ -129,9 +130,9 @@ def test_runner_wires_sampler_logprobs_and_zeros_padding_rows(monkeypatch):
     monkeypatch.setattr(runner, "job_body", lambda config: body)
     monkeypatch.setattr(runner, "write_job_record", lambda config, body: None)
     monkeypatch.setattr(runner, "build_renderer", lambda model, renderer_name=None: (tokenizer, renderer, "fake"))
-    monkeypatch.setattr(runner, "make_client", lambda *args, **kwargs: _Client())
+    monkeypatch.setattr(runner, "make_client", lambda *args, **kwargs: client_options.append(kwargs) or _Client())
     monkeypatch.setattr(runner, "running_job", lambda client, body, job_id=None: nullcontext("job-1"))
-    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: ml_logger)
+    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: nullcontext(ml_logger))
     monkeypatch.setattr(
         runner,
         "forward_backward_step",
@@ -150,9 +151,11 @@ def test_runner_wires_sampler_logprobs_and_zeros_padding_rows(monkeypatch):
         max_steps=1,
         eval_every=0,
         use_sampler_logprobs=True,
+        poll_timeout=90.0,
     )
     runner.train(config, _Task())
 
+    assert client_options == [{"poll_timeout": 90.0}]
     assert generate_calls[0]["sampling_params"]["logprobs"] == 0
     assert generate_calls[0]["sampling_params"]["return_sampled_logprobs_only"] is True
     ctx = step_calls[0]["context"]

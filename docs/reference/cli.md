@@ -1200,9 +1200,12 @@ checkpoint, or stage source, or `PRODUCTION` for a registered version; see
 must be at most 8 or a multiple of 8. `inference` may also carry `vllm_config`,
 engine options. If it sets `tensor_parallel_size` or `pipeline_parallel_size`,
 their product must equal `gpus_per_replica`; if it sets neither, each replica
-runs with tensor parallelism across its GPUs
-([REST API reference section 14.2](rest-api.md#142-deployment-spec)). `create --help` shows a full example
-spec, and `create --dry-run` checks a spec and prints it without connecting.
+runs with tensor parallelism across its GPUs. For the rules of an `extra_env`
+in `vllm_config` (engine environment variables), see
+[REST API reference section 14.2](rest-api.md#142-deployment-spec). Don't put
+secrets in `extra_env`: `describe` shows it as stored. `create --help` shows a
+full example spec, and `create --dry-run` checks a spec and prints it without
+connecting.
 
 `create`, `create --wait`, and `wait` print the same summary (plus `failure`
 when the deployment failed):
@@ -1265,7 +1268,12 @@ since the server keeps the version's files, not its name). A deployment of
 weights imported from a stage reads back as `{"type": "external", "model": <base
 model>}`, without its stage path. A `PRODUCTION` deployment has no
 `base_url`: while it can serve, `describe` shows `model` and `note` instead
-(see [Registered Models](#registered-models)).
+(see [Registered Models](#registered-models)). `spec.inference.vllm_config`
+shows the engine options as the service stored them, which can differ from the
+spec: sizes such as `tensor_parallel_size` and `max_model_len` are filled in at
+create, and numbers may read back as floats. A deployment that stored no engine
+options has no `vllm_config`. Don't put secrets in `extra_env`: `describe` shows
+it as stored.
 
 ```json
 {
@@ -1278,7 +1286,7 @@ model>}`, without its stage path. A `PRODUCTION` deployment has no
   "schema": "PUBLIC",
   "spec": {
     "deployment": {"class": "EVALUATION", "gpu_type": "H200", "gpus_per_replica": 1, "min_replicas": 1},
-    "inference": {"max_seq_len": 8192},
+    "inference": {"max_seq_len": 8192, "vllm_config": {"max_model_len": 8192.0, "tensor_parallel_size": 1.0}},
     "source": {"model": "Qwen/Qwen3-1.7B", "type": "base_model"}
   },
   "status": "READY"
