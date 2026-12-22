@@ -4105,10 +4105,14 @@ the deployment, for example speculative decoding:
               "vllm_config": {"speculative_config": {"method": "ngram", "num_speculative_tokens": 4}}}
 ```
 
-The client checks only the sizes it can compare with the spec. The service
-checks the other options, so a new engine option needs no client release.
-`speculative_config.model` may name a base model as a draft; a training
-checkpoint can't be a draft yet.
+The client checks only the sizes it can compare with the spec, and the shape
+and characters of `extra_env`: names can't be empty or contain `=` or NUL, and
+values can't contain NUL. The service checks the other options, so a new engine
+option needs no client release. The service refuses an `extra_env` name or a
+value it doesn't support, and its error at create lists the supported ones. On
+some deployments it doesn't check names or values and passes them to the
+engine unchanged. `speculative_config.model` may name a base model as a
+draft; a training checkpoint can't be a draft yet.
 
 Client-side checks (all others are left to the server):
 
@@ -4127,7 +4131,7 @@ Client-side checks (all others are left to the server):
 | `inference` | `max_seq_len` required; `vllm_config` optional, and an object |
 | `vllm_config.tensor_parallel_size`, `vllm_config.pipeline_parallel_size` | positive integers; their product (each 1 if unset) equals `gpus_per_replica` |
 | `vllm_config.max_model_len` | a positive integer equal to `max_seq_len` |
-| `vllm_config.extra_env` | refused: not supported for model deployments yet |
+| `vllm_config.extra_env` | optional; an object of engine environment variables whose names are non-empty strings without `=`; values must be strings; neither can contain NUL. It's sent unchanged; the server refuses a name or a value it doesn't support, and its error at create lists the supported ones; on some deployments it doesn't check names or values (see above). Don't put secrets in it: `describe` shows it as stored |
 
 Which models can be deployed, and the minimum GPUs per replica each needs, is
 decided by the server (`Unsupported model for a model deployment: <name>`), as
@@ -4146,12 +4150,12 @@ The spec becomes a `POST /deployments` body:
 }
 ```
 
-`vllm_config` is the spec's, with `max_model_len` set to `max_seq_len`. When
-the spec sets neither `tensor_parallel_size` nor `pipeline_parallel_size`,
-`tensor_parallel_size` is `gpus_per_replica`. Either way the server runs
-`min_replicas * gpus_per_replica` GPUs. The source is sent as the spec gives it,
-except that a checkpoint source becomes
-`{"type": "checkpoint", "model": <the source job's model>, "checkpoint": {"job_id", "checkpoint_id"}}`
+`vllm_config` is the spec's (including `extra_env`, unchanged), with
+`max_model_len` set to `max_seq_len`. When the spec sets neither
+`tensor_parallel_size` nor `pipeline_parallel_size`, `tensor_parallel_size` is
+`gpus_per_replica`. Either way the server runs `min_replicas * gpus_per_replica`
+GPUs. The source is sent as the spec gives it, except that a checkpoint source
+becomes `{"type": "checkpoint", "model": <the source job's model>, "checkpoint": {"job_id", "checkpoint_id"}}`
 and a `registry_model` source becomes
 `{"type": "registry_model", "registry_model": {"name", "version"}}`. A
 `PRODUCTION` body also has `deployment.name`. The response is `{"job_id", "model_id": "sf-ct-<UUID>"}`,
@@ -4326,6 +4330,7 @@ accepted by `create`. `spec.inference.vllm_config` is the sub-job's stored
 `inference_config.vllm_config`, as stored, as a job read returns it: it
 includes the sizes the client or service filled in, and numbers may be floats.
 It is left out when the record stores no `vllm_config`. `get`, `list`, and `wait` don't return it.
+Don't put secrets in `extra_env`: `describe` shows it as stored.
 
 Missing metadata is reported, not guessed:
 

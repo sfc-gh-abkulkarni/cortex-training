@@ -1200,9 +1200,12 @@ checkpoint, or stage source, or `PRODUCTION` for a registered version; see
 must be at most 8 or a multiple of 8. `inference` may also carry `vllm_config`,
 engine options. If it sets `tensor_parallel_size` or `pipeline_parallel_size`,
 their product must equal `gpus_per_replica`; if it sets neither, each replica
-runs with tensor parallelism across its GPUs
-([REST API reference section 14.2](rest-api.md#142-deployment-spec)). `create --help` shows a full example
-spec, and `create --dry-run` checks a spec and prints it without connecting.
+runs with tensor parallelism across its GPUs. For the rules of an `extra_env`
+in `vllm_config` (engine environment variables), see
+[REST API reference section 14.2](rest-api.md#142-deployment-spec). Don't put
+secrets in `extra_env`: `describe` shows it as stored. `create --help` shows a
+full example spec, and `create --dry-run` checks a spec and prints it without
+connecting.
 
 `create`, `create --wait`, and `wait` print the same summary (plus `failure`
 when the deployment failed):
@@ -1269,7 +1272,8 @@ model>}`, without its stage path. A `PRODUCTION` deployment has no
 shows the engine options as the service stored them, which can differ from the
 spec: sizes such as `tensor_parallel_size` and `max_model_len` are filled in at
 create, and numbers may read back as floats. A deployment that stored no engine
-options has no `vllm_config`.
+options has no `vllm_config`. Don't put secrets in `extra_env`: `describe` shows
+it as stored.
 
 ```json
 {
