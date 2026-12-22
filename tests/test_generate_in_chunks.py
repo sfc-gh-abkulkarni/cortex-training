@@ -145,6 +145,7 @@ def test_runner_chunks_large_media_generate_batch_concurrently(monkeypatch):
     body = _rl_body(dp_gpus=1, sp_size=1)
     events: list[str] = []
     chunk_sizes: dict[str, int] = {}
+    client_options: list[dict] = []
     img_prompt = MediaPrompt(model_input=_image_prompt(b"img"), kind="image", token_id=99)
 
     class _Client:
@@ -187,15 +188,16 @@ def test_runner_chunks_large_media_generate_batch_concurrently(monkeypatch):
     monkeypatch.setattr(runner, "job_body", lambda config: body)
     monkeypatch.setattr(runner, "write_job_record", lambda config, body: None)
     monkeypatch.setattr(runner, "build_renderer", lambda model, renderer_name=None: (tokenizer, renderer, "fake"))
-    monkeypatch.setattr(runner, "make_client", lambda *args, **kwargs: _Client())
+    monkeypatch.setattr(runner, "make_client", lambda *args, **kwargs: client_options.append(kwargs) or _Client())
     monkeypatch.setattr(runner, "running_job", lambda client, body, job_id=None: nullcontext("job-1"))
-    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: ml_logger)
+    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: nullcontext(ml_logger))
     monkeypatch.setattr(runner, "forward_backward_step", lambda *args, **kwargs: ({"avg_loss": 0.0}, {}))
     monkeypatch.setattr(runner, "sync_weights", lambda *args, **kwargs: None)
     monkeypatch.setattr(runner, "save_example_checkpoints", lambda *args, **kwargs: {})
     monkeypatch.setattr(runner, "log_saved_checkpoints", lambda **kwargs: None)
 
-    config = math_train.Config(problems_per_batch=150, group_size=2, max_steps=1, eval_every=0)
+    config = math_train.Config(problems_per_batch=150, group_size=2, max_steps=1, eval_every=0, poll_timeout=90.0)
     runner.train(config, _Task())
 
+    assert client_options == [{"poll_timeout": 90.0}]
     assert events == ["generate:256", "generate:44", "poll:req-0", "poll:req-1"]

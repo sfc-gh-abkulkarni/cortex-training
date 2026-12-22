@@ -4,10 +4,12 @@ import argparse
 import io
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 import cortex_training.cli.commands as cli
+from cortex_training.client import CortexTrainingClient
 
 JOB_ID = "12345678-1234-4234-8234-123456789abc"
 DEPLOYMENT_ID = f"sf-ct-{JOB_ID}"
@@ -442,6 +444,42 @@ def test_create_dry_run_keeps_engine_options(tmp_path, monkeypatch):
     assert json.loads(stdout.getvalue())["inference"] == inference
 
 
+@pytest.mark.parametrize(
+    ("extra_env", "error"),
+    [
+        ({"MY_FLAG": "1"}, None),
+        ({"MY_FLAG": 1}, "inference.vllm_config.extra_env name starting 'MY_FLAG' must be a string, got int"),
+        ({"A=B": "1"}, "inference.vllm_config.extra_env name starting 'A' must not contain '=' or NUL"),
+        ({"A\0B": "1"}, "inference.vllm_config.extra_env name starting 'A' must not contain '=' or NUL"),
+        ({"MY_FLAG": "x\0y"}, "inference.vllm_config.extra_env name starting 'MY_FLAG' must not contain NUL"),
+    ],
+)
+def test_create_dry_run_checks_the_shape_of_extra_env(tmp_path, extra_env, error):
+    inference = {"max_seq_len": 8192, "vllm_config": {"extra_env": extra_env}}
+    spec_path = tmp_path / "deployment.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "deployment": {"class": "EVALUATION", "min_replicas": 1, "gpus_per_replica": 1, "gpu_type": "H200"},
+                "source": {"type": "base_model", "model": "Qwen/Qwen3-1.7B"},
+                "inference": inference,
+            }
+        )
+    )
+    stdout, stderr = io.StringIO(), io.StringIO()
+
+    result = cli.main(
+        ["model-deployment", "create", "--spec", str(spec_path), "--dry-run"], stdout=stdout, stderr=stderr
+    )
+
+    if error is None:
+        assert result == 0
+        assert json.loads(stdout.getvalue())["inference"] == inference
+    else:
+        assert result == 1
+        assert error in stderr.getvalue()
+
+
 def test_create_dry_run_reports_spec_errors(tmp_path):
     spec_path = tmp_path / "deployment.json"
     spec_path.write_text(json.dumps({"deployment": {"class": "EVALUATION"}}))
@@ -704,6 +742,48 @@ def test_unknown_model_deployment_subcommand_is_rejected():
             io.StringIO(),
             io.StringIO(),
         )
+
+
+def test_describe_prints_the_stored_engine_options_and_list_does_not():
+    job = {
+        "job_id": JOB_ID,
+        "status": "JOB_STATE_RUNNING",
+        "sub_jobs": [
+            {
+                "sub_job_id": SUB_JOB_ID,
+                "job_type": "sampling",
+                "model_name": "Qwen/Qwen3-1.7B",
+                "inference_config": {
+                    "deployment_class": "EVALUATION",
+                    "num_replicas": 1.0,
+                    "n_gpus": 1.0,
+                    "max_seq_len": 8192.0,
+                    "vllm_config": {
+                        "tensor_parallel_size": 1.0,
+                        "max_model_len": 8192.0,
+                        "extra_env": {"VLLM_LOGGING_LEVEL": "DEBUG"},
+                    },
+                },
+            }
+        ],
+    }
+    client = CortexTrainingClient(base_url="http://test.local", database="DB", schema="SCH")
+    client._read_deployment_record = MagicMock(return_value=None)
+    client._list_deployment_records = MagicMock(return_value=None)
+    client.get_job = MagicMock(return_value=job)
+    client.list_jobs = MagicMock(return_value=[job])
+
+    scope = ("--database", "DB", "--schema", "SCH")
+    result, stdout, _ = run_cli(client, "model-deployment", "describe", DEPLOYMENT_ID, *scope)
+    _, listed, _ = run_cli(client, "model-deployment", "list", *scope)
+
+    assert result == 0
+    assert json.loads(stdout)["spec"]["inference"]["vllm_config"] == {
+        "tensor_parallel_size": 1.0,
+        "max_model_len": 8192.0,
+        "extra_env": {"VLLM_LOGGING_LEVEL": "DEBUG"},
+    }
+    assert json.loads(listed) == {"deployments": [{"deployment": DEPLOYMENT_ID, "status": "READY"}]}
 
 
 def test_describe_prints_creation_spec_for_one_opaque_id():
