@@ -56,7 +56,7 @@ def _patch_runner(monkeypatch, body: dict, *, client, logged_metrics, save_calls
     monkeypatch.setattr(runner, "build_renderer", lambda model, renderer_name=None: (tokenizer, renderer, "fake"))
     monkeypatch.setattr(runner, "make_client", _fake_make_client)
     monkeypatch.setattr(runner, "running_job", lambda client, body, job_id=None: nullcontext(job_id or "job-1"))
-    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: ml_logger)
+    monkeypatch.setattr(runner, "setup_logging", lambda *args, **kwargs: nullcontext(ml_logger))
     monkeypatch.setattr(runner, "forward_backward_step", lambda *args, **kwargs: ({"avg_loss": 0.1}, {}))
     monkeypatch.setattr(runner, "sync_weights", lambda *args, **kwargs: None)
     monkeypatch.setattr(

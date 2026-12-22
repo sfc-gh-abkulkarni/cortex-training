@@ -72,6 +72,9 @@ class Config:
     save_every: int = 0
     eval_temperature: float | None = 0.0
     eval_max_tokens: int | None = None
+    # Request per-token sampler log-probs and send them as old_log_probs_shifted so the server logs
+    # trainer-vs-sampler log-prob agreement and activates GRPO importance weighting / clipping.
+    use_sampler_logprobs: bool = False
     # Client poll timeout in seconds; None keeps the client default (1800s).
     poll_timeout: float | None = None
     # Job idle reclamation timeout in seconds (300-604800, or 0 to disable); None keeps the server default (1800s).
